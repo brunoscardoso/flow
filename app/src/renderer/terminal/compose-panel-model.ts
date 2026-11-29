@@ -20,9 +20,18 @@ export const COMPOSE_PANEL_STRINGS = {
   loading: "Reading this thread's containers…",
   none: "This thread doesn't keep data of its own in Docker.",
   failed: "Flow couldn't read this thread's containers.",
-  servicesHeading: 'Services',
+  servicesHeading: "This thread's services",
+  servicesHint: 'own data',
+  pillLive: 'Running',
+  pillNotLive: 'Not running',
+  dataBoxHeading: 'Data',
+  dataNone: 'none yet',
+  more: 'More',
+  moreTitle: 'Reset or delete this thread’s data',
+  resetDetail: 'Start again with empty data',
+  deleteDetail: 'Removes it from this computer',
   dataHeading: "This thread's data",
-  noData: 'No data yet. The next Run makes it.',
+  noData: 'Made the first time you start. Each thread keeps its own copy.',
   restart: 'Restart',
   start: 'Start',
   restartTitle: "Restart this thread's services",
@@ -62,8 +71,19 @@ export interface ComposeVolumeRow {
   size: string
 }
 
+/** Services Flow runs as written, grouped by why: one line each instead of one per service. */
+export interface LeftAloneGroup {
+  reason: string
+  services: string[]
+}
+
 export interface ComposePanelFace {
   title: string
+  /** "Containers" — the card's heading; the thread's title goes under it. */
+  heading: string
+  subtitle: string
+  /** The short state beside the heading: "Running" / "Not running". */
+  pill: { label: string; tone: RunDotTone }
   status: string
   live: boolean
   services: ComposeServiceRow[]
@@ -77,6 +97,8 @@ export interface ComposePanelFace {
   sharedNote: string | null
   /** Sentences about services run without data of their own. */
   notes: string[]
+  /** The same services, folded: "6 more services run as written…", opened to their reasons. Null when none. */
+  leftAlone: { summary: string; groups: LeftAloneGroup[] } | null
   /** Set when Docker could not be asked. */
   problem: string | null
   restart: { label: string; title: string }
@@ -147,6 +169,24 @@ function serviceName(service: RunThreadDataService, many: boolean): string {
   return many ? `${service.service} · ${service.projectName}` : service.service
 }
 
+/** "1 more service runs as written…", "6 more services run as written…". */
+export function leftAloneSummary(count: number): string {
+  return count === 1
+    ? '1 more service runs as written, without data of its own'
+    : `${count} more services run as written, without data of their own`
+}
+
+/** Group the services Flow leaves alone by their reason, in first-seen order. */
+export function groupLeftAlone(entries: ReadonlyArray<{ service: string; reason: string }>): LeftAloneGroup[] {
+  const groups: LeftAloneGroup[] = []
+  for (const entry of entries) {
+    const group = groups.find((candidate) => candidate.reason === entry.reason)
+    if (group === undefined) groups.push({ reason: entry.reason, services: [entry.service] })
+    else if (!group.services.includes(entry.service)) group.services.push(entry.service)
+  }
+  return groups
+}
+
 /** What the panel shows; `data` null means nothing to show (it says why). */
 export function composePanelFace(threadTitle: string | null, data: RunThreadData): ComposePanelFace {
   const title = `${COMPOSE_PANEL_STRINGS.title} · ${threadTitle !== null && threadTitle.trim() !== '' ? threadTitle.trim() : COMPOSE_PANEL_STRINGS.untitled}`
@@ -162,8 +202,14 @@ export function composePanelFace(threadTitle: string | null, data: RunThreadData
     size: sizeOf(volume.sizeBytes),
   }))
   const notes = data.unreadable.map((entry) => `${entry.service}: ${entry.reason}`)
+  const groups = groupLeftAlone(data.unreadable)
+  const leftAloneCount = groups.reduce((sum, group) => sum + group.services.length, 0)
   return {
     title,
+    heading: COMPOSE_PANEL_STRINGS.title,
+    subtitle: threadTitle !== null && threadTitle.trim() !== '' ? threadTitle.trim() : COMPOSE_PANEL_STRINGS.untitled,
+    pill: data.live ? { label: COMPOSE_PANEL_STRINGS.pillLive, tone: 'ok' } : { label: COMPOSE_PANEL_STRINGS.pillNotLive, tone: 'off' },
+    leftAlone: leftAloneCount === 0 ? null : { summary: leftAloneSummary(leftAloneCount), groups },
     status: data.live ? COMPOSE_PANEL_STRINGS.live : COMPOSE_PANEL_STRINGS.notLive,
     live: data.live,
     services,

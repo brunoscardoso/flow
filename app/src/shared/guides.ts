@@ -349,9 +349,9 @@ export const GUIDE_TOURS: readonly GuideTour[] = [
     avoid: '.fl-run-menu',
     steps: [
       {
-        anchor: ['.fl-run-menu .fl-run-menu-item.once', '.fl-run-menu .fl-run-menu-empty'],
+        anchor: ['.fl-run-menu .fl-run-menu-item.once', '.fl-run-menu .fl-run-menu-empty', '.fl-run-menu [data-menu-tab="commands"]'],
         title: 'Run once',
-        body: 'Actions you run by hand, such as a migration, grouped by project. Press one and it runs in its own terminal tab, then stops. Run never starts these.',
+        body: 'Actions you run by hand, such as a migration, grouped by project under Run once on the Commands tab. Press one and it runs in its own terminal tab, then stops. Run never starts these.',
       },
       {
         anchor: ['.fl-run-menu .fl-run-menu-tag'],

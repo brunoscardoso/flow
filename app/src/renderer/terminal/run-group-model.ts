@@ -79,6 +79,7 @@ export const DOCKER_STRINGS = {
   manageTitle: "See this thread's services and data, restart them, or reset the data",
   openDocker: 'Open Docker',
   resetData: 'Reset data…',
+  showOutput: 'Show output',
   notRunningTitle: "Docker isn't running",
   notRunning: "The Docker services can't start until Docker is open. Press Start Docker again once it is.",
   portClash:
@@ -417,14 +418,14 @@ export interface LaunchpadMenu {
   /** No one-time action is turned on: the menu says so and offers to add one. */
   empty: boolean
   /** "Run all running steps": shown when there are running steps; disabled while they run. */
-  runAll: { shown: boolean; disabled: boolean; title: string }
+  runAll: { shown: boolean; disabled: boolean; title: string; summary: string }
   /** "Reload all": shown once the running steps have been started (moved here from the pill). */
   reloadAll: boolean
   /** "Stop all": shown while the running steps run (moved here from the pill). */
   stopAll: boolean
   /** The thread's Docker group, when its projects use their own data; null otherwise. */
   docker: DockerMenuGroup | null
-  /** With a Docker group: the steps that run on this computer, under their own heading. */
+  /** The steps that run on this computer — the Steps tab. */
   local: RunMenuStepRow[]
 }
 
@@ -459,7 +460,9 @@ export interface DockerNoticeFace {
   /** What Docker or the service printed — shown in a mono block, never as the sentence. */
   lines: string | null
   /** The button the notice offers. */
-  action: 'open-docker' | 'reset' | null
+  action: 'open-docker' | 'reset' | 'show-output' | null
+  /** The tab Show output opens: the failed command's own. */
+  outputTerminalId?: string
 }
 
 export interface DockerMenuGroup {
@@ -533,12 +536,97 @@ export function launchpadMenu(view: RunView | null, dockerElsewhere: RunDockerEl
       shown: services > 0,
       disabled: services === 0 || active,
       title: services === 0 ? RUN_STRINGS.runAllNone : active ? RUN_STRINGS.runAllGoing : RUN_STRINGS.runTitle,
+      summary: runAllSummary(docker !== null, localStepRows(view).length),
     },
     reloadAll: face.canReload,
     stopAll: face.canStop,
     docker,
-    local: docker === null ? [] : localStepRows(view),
+    local: localStepRows(view),
   }
+}
+
+// ─── the Run menu's tabs ─────────────────────────────────────────────────────
+//
+// The menu grew to every section at once and ran off short windows. It is now
+// one tab at a time — Commands, Docker, Terminal — with Run all and the other
+// whole-Run actions in a footer every tab shares. Commands holds both kinds of
+// command Flow runs for you, under two plain headings: the ones that keep
+// running (Run all starts them) and the ones that run once and stop.
+
+export type RunMenuTabId = 'commands' | 'docker' | 'terminal'
+
+export const RUN_MENU_TAB_STRINGS = {
+  commands: 'Commands',
+  docker: 'Docker',
+  terminal: 'Terminal',
+  commandsTitle: 'The commands Flow runs for you',
+  dockerTitle: "This thread's containers and their data",
+  terminalTitle: 'Open a new terminal',
+  keepRunning: 'Keep running',
+  keepRunningHint: 'Run all starts these',
+  runOnce: 'Run once',
+  runOnceHint: 'Each runs, then stops',
+  runAll: 'Run all',
+  tabs: 'Run sections',
+} as const
+
+/** What Run all starts, beside it in the footer: "Docker and 4 commands", "1 command", "Docker". */
+export function runAllSummary(docker: boolean, steps: number): string {
+  const counted = steps === 0 ? '' : `${steps} ${steps === 1 ? 'command' : 'commands'}`
+  if (docker && counted !== '') return `Docker and ${counted}`
+  if (docker) return 'Docker'
+  return counted
+}
+
+export interface RunMenuTab {
+  id: RunMenuTabId
+  label: string
+  title: string
+  /** How many rows it holds, beside its name; null shows none. */
+  count: number | null
+  /** A state dot beside its name (Docker only); null shows none. */
+  dot: RunDotTone | null
+}
+
+/** Docker's dot: its data running here, getting ready, or in trouble. */
+function dockerTabDot(group: DockerMenuGroup): RunDotTone | null {
+  if (group.notices.some((notice) => notice.tone === 'error')) return 'bad'
+  if (group.services.some((service) => service.tone === 'busy')) return 'busy'
+  if (group.liveHere) return 'ok'
+  return null
+}
+
+/**
+ * The tabs of the Run menu, in order. `menu` is null when the panel has no
+ * Run (no project, not read yet, or not set up): only Terminal then — and a
+ * single tab draws no tab bar.
+ */
+export function runMenuTabs(menu: LaunchpadMenu | null): RunMenuTab[] {
+  const tabs: RunMenuTab[] = []
+  if (menu !== null) {
+    const commands = menu.local.length + menu.groups.reduce((sum, group) => sum + group.items.length, 0)
+    tabs.push({ id: 'commands', label: RUN_MENU_TAB_STRINGS.commands, title: RUN_MENU_TAB_STRINGS.commandsTitle, count: commands > 0 ? commands : null, dot: null })
+  }
+  if (menu?.docker != null) {
+    tabs.push({ id: 'docker', label: RUN_MENU_TAB_STRINGS.docker, title: RUN_MENU_TAB_STRINGS.dockerTitle, count: null, dot: dockerTabDot(menu.docker) })
+  }
+  tabs.push({ id: 'terminal', label: RUN_MENU_TAB_STRINGS.terminal, title: RUN_MENU_TAB_STRINGS.terminalTitle, count: null, dot: null })
+  return tabs
+}
+
+/** The tab the menu opens on: the one used last when it is still there, else the first. */
+export function pickRunMenuTab(tabs: readonly RunMenuTab[], last: RunMenuTabId | null): RunMenuTabId {
+  if (last !== null && tabs.some((tab) => tab.id === last)) return last
+  return tabs[0]?.id ?? 'terminal'
+}
+
+/** ArrowLeft / ArrowRight across the tabs, wrapping; the current tab when there is one tab. */
+export function stepRunMenuTab(tabs: readonly RunMenuTab[], current: RunMenuTabId, key: 'ArrowLeft' | 'ArrowRight'): RunMenuTabId {
+  const at = tabs.findIndex((tab) => tab.id === current)
+  if (tabs.length === 0) return current
+  if (at < 0) return tabs[0]!.id
+  const next = key === 'ArrowRight' ? (at + 1) % tabs.length : (at - 1 + tabs.length) % tabs.length
+  return tabs[next]!.id
 }
 
 // ─── the Run menu's Docker group ─────────────────────────────────────────────
@@ -611,7 +699,12 @@ export function splitDetail(detail: string): { sentence: string; lines: string |
 const PORT_CLASH = /^(.+?) and (.+?) both use port (\d+)/
 
 /** One notice of the Docker group in the reader's words. */
-export function dockerNoticeFace(notice: RunDockerNotice, offerOpenDocker: boolean, index: number): DockerNoticeFace {
+export function dockerNoticeFace(
+  notice: RunDockerNotice,
+  offerOpenDocker: boolean,
+  index: number,
+  outputTerminalId: string | null = null,
+): DockerNoticeFace {
   const key = `${notice.kind}:${notice.projectRoot ?? ''}:${index}`
   const { sentence, lines } = splitDetail(notice.detail)
   switch (notice.kind) {
@@ -634,8 +727,11 @@ export function dockerNoticeFace(notice: RunDockerNotice, offerOpenDocker: boole
     case 'migration-refused':
       return { key, tone: 'warning', title: null, sentence: `${sentence} ${DOCKER_STRINGS.refusedTail}`, lines, action: null }
     case 'switch-failed':
-    case 'migration-failed':
       return { key, tone: 'error', title: null, sentence, lines, action: null }
+    case 'migration-failed':
+      return outputTerminalId === null
+        ? { key, tone: 'error', title: null, sentence, lines, action: null }
+        : { key, tone: 'error', title: null, sentence, lines, action: 'show-output', outputTerminalId }
     case 'no-data-commands':
     case 'services-not-ready':
     default:
@@ -654,6 +750,22 @@ export function stoppedRightAwayFace(step: RunStepState): DockerNoticeFace {
     lines,
     action: 'reset',
   }
+}
+
+/**
+ * The tab of the data command that failed in a project — the newest one that
+ * exited with an error and whose tab is still open — or null.
+ */
+export function failedDataTab(once: readonly RunOnceState[], projectRoot: string | null): string | null {
+  const failed = once.filter(
+    (entry) =>
+      entry.key.includes(DOCKER_DATA_KEY) &&
+      (projectRoot === null || entry.projectRoot === projectRoot) &&
+      entry.status === 'exited' &&
+      entry.exitCode !== 0 &&
+      entry.terminalId !== null,
+  )
+  return failed.at(-1)?.terminalId ?? null
 }
 
 function dataRow(once: RunOnceState): DockerDataRow {
@@ -716,7 +828,7 @@ export function dockerMenuGroup(view: RunView | null, elsewhere: RunDockerElsewh
     const fingerprint = `${notice.kind}\u0000${notice.detail}`
     if (seen.has(fingerprint)) continue
     seen.add(fingerprint)
-    notices.push(dockerNoticeFace(notice, view.state.offerOpenDocker === true, index))
+    notices.push(dockerNoticeFace(notice, view.state.offerOpenDocker === true, index, notice.kind === 'migration-failed' ? failedDataTab(view.state.once ?? [], notice.projectRoot) : null))
   }
   for (const step of stateSteps) if (step.offerReset === true && step.status === 'exited') notices.push(stoppedRightAwayFace(step))
   const started = stateSteps.some((step) => step.status !== 'idle' || step.terminalId !== null)

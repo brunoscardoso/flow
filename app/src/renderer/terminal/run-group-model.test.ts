@@ -12,12 +12,18 @@ import {
   dockerMenuGroup,
   switchSentence,
   dockerNoticeFace,
+  failedDataTab,
   splitDetail,
   stoppedRightAwayFace,
   askAgentPrompt,
   durationLabel,
   groupHasRun,
   launchpadMenu,
+  pickRunMenuTab,
+  runAllSummary,
+  RUN_MENU_TAB_STRINGS,
+  runMenuTabs,
+  stepRunMenuTab,
   launchpadMenuEntries,
   linesLabel,
   moveMenuFocus,
@@ -403,7 +409,7 @@ describe('the Launchpad menu', () => {
     ])
     expect(menu.groups[0]!.items[0]).toMatchObject({ command: 'npm run migrate', asksFirst: true, running: false, disabled: false })
     expect(menu.groups[1]!.items[0]).toMatchObject({ running: true, title: RUN_STRINGS.onceRunningTitle })
-    expect(menu.runAll).toEqual({ shown: true, disabled: false, title: RUN_STRINGS.runTitle })
+    expect(menu.runAll).toMatchObject({ shown: true, disabled: false, title: RUN_STRINGS.runTitle })
     expect(launchpadMenuEntries(menu)).toEqual([
       { kind: 'once', key: '/work/lumen::migrate' },
       { kind: 'once', key: '/work/lumen::seed' },
@@ -416,7 +422,7 @@ describe('the Launchpad menu', () => {
   it('with no actions it says so and offers to add one; Run all is disabled while steps run and hidden without steps', () => {
     const going = launchpadMenu(view([step('web', 'running')], true))
     expect(going.empty).toBe(true)
-    expect(going.runAll).toEqual({ shown: true, disabled: true, title: RUN_STRINGS.runAllGoing })
+    expect(going.runAll).toMatchObject({ shown: true, disabled: true, title: RUN_STRINGS.runAllGoing })
     // While steps run, Reload all and Stop all are in the menu (moved from the pill).
     expect(going).toMatchObject({ reloadAll: true, stopAll: true })
     expect(launchpadMenuEntries(going)).toEqual([{ kind: 'add' }, { kind: 'reload-all' }, { kind: 'stop-all' }, { kind: 'edit' }])
@@ -533,7 +539,7 @@ describe('the Run menu’s Docker section — its three faces', () => {
     // Run all still starts Docker and the local steps.
     const menu = launchpadMenu(idle())
     expect(menu.runAll).toMatchObject({ shown: true, disabled: false })
-    expect(menu.local.map((row) => row.name)).toEqual(['web'])
+    expect(menu.local).toHaveLength(1)
   })
 
   it('another thread’s data runs: whose, by title, and Switch to this thread', () => {
@@ -588,14 +594,17 @@ describe('the Run menu’s Docker group', () => {
   it('is absent when the thread keeps no data of its own', () => {
     expect(dockerMenuGroup(null)).toBeNull()
     expect(dockerMenuGroup(view([step('web', 'running')], true))).toBeNull()
-    expect(launchpadMenu(view([step('web', 'running')], true))).toMatchObject({ docker: null, local: [] })
+    // Without Docker the steps still list, for the Steps tab.
+    const menu = launchpadMenu(view([step('web', 'running')], true))
+    expect(menu.docker).toBeNull()
+    expect(menu.local).toHaveLength(1)
   })
 
   it('Run all stays available after Start Docker while local steps are idle, and turns off once they go', () => {
     const dockerOnly = launchpadMenu(dockerView([dockerStep('db', 'running')], { active: true }, [step('web', 'idle')]))
-    expect(dockerOnly.runAll).toEqual({ shown: true, disabled: false, title: RUN_STRINGS.runTitle })
+    expect(dockerOnly.runAll).toMatchObject({ shown: true, disabled: false, title: RUN_STRINGS.runTitle })
     const allGoing = launchpadMenu(dockerView([dockerStep('db', 'running')], { active: true }, [step('web', 'running')]))
-    expect(allGoing.runAll).toEqual({ shown: true, disabled: true, title: RUN_STRINGS.runAllGoing })
+    expect(allGoing.runAll).toMatchObject({ shown: true, disabled: true, title: RUN_STRINGS.runAllGoing })
   })
 
   it('services with their port or status; the pill only while this thread’s data runs', () => {
@@ -672,5 +681,97 @@ describe('the Run menu’s Docker group', () => {
     expect(group.services[0]!.title).not.toContain('FATAL')
     expect(group.notices).toEqual([stoppedRightAwayFace(s)])
     expect(group.notices[0]).toMatchObject({ title: 'db stopped after it started', lines: 'FATAL: database files are incompatible', action: 'reset' })
+  })
+})
+
+describe('a failed database update offers its output', () => {
+  const data = (n: number, over: Partial<RunOnceState> = {}): RunOnceState => ({
+    key: `${ROOT}::docker-data:migration-${n}`,
+    name: 'Update database',
+    projectRoot: ROOT,
+    projectName: 'lumen',
+    status: 'exited',
+    terminalId: `term-${n}`,
+    exitCode: 1,
+    durationMs: 900,
+    ...over,
+  })
+  const failed = { projectRoot: ROOT, kind: 'migration-failed' as const, detail: "Updating this conversation's database didn't finish, so the rest of its data steps didn't run." }
+
+  it('Show output opens the tab of the command that failed', () => {
+    const v = dockerView([dockerStep('db', 'running')], { active: true, dockerNotices: [failed], once: [data(1)] })
+    expect(dockerMenuGroup(v)!.notices[0]).toMatchObject({ action: 'show-output', outputTerminalId: 'term-1' })
+  })
+
+  it('no button when the failed tab is gone', () => {
+    const v = dockerView([dockerStep('db', 'running')], { active: true, dockerNotices: [failed], once: [data(1, { terminalId: null })] })
+    // Positive first: the notice itself is still shown.
+    expect(dockerMenuGroup(v)!.notices).toHaveLength(1)
+    expect(dockerMenuGroup(v)!.notices[0]!.action).toBeNull()
+  })
+
+  it('picks the newest failure of that project, never a success or a running one', () => {
+    const once = [data(1), data(2, { exitCode: 0 }), data(3, { status: 'running', exitCode: null }), data(4, { projectRoot: '/work/other' })]
+    expect(failedDataTab(once, ROOT)).toBe('term-1')
+    expect(failedDataTab([...once, data(5)], ROOT)).toBe('term-5')
+    expect(failedDataTab([{ ...data(6), key: `${ROOT}::once:migrate` }], ROOT)).toBeNull()
+  })
+})
+
+describe('the Run menu’s tabs', () => {
+  it('Commands, Docker, Terminal — Docker only with a Docker group, Terminal always', () => {
+    const v = dockerView([dockerStep('db', 'running')], { active: true }, [step('web', 'idle')])
+    const tabs = runMenuTabs(launchpadMenu(withOnce(v, [onceStep('migrate'), onceStep('seed')])))
+    // Commands counts both kinds: one that keeps running and two that run once.
+    expect(tabs.map((tab) => [tab.id, tab.count])).toEqual([
+      ['commands', 3],
+      ['docker', null],
+      ['terminal', null],
+    ])
+    // This thread's data is running: Docker carries a green dot.
+    expect(tabs.find((tab) => tab.id === 'docker')?.dot).toBe('ok')
+    // No Docker group: Commands and Terminal.
+    expect(runMenuTabs(launchpadMenu(view([], false, 0))).map((tab) => tab.id)).toEqual(['commands', 'terminal'])
+    // No Run at all (not set up, or no project): Terminal alone, so no tab bar.
+    expect(runMenuTabs(null).map((tab) => tab.id)).toEqual(['terminal'])
+  })
+
+  it('the Docker dot says getting ready, trouble, or nothing while another thread’s data runs', () => {
+    const starting = runMenuTabs(launchpadMenu(dockerView([dockerStep('db', 'starting')], { active: true })))
+    expect(starting.find((tab) => tab.id === 'docker')?.dot).toBe('busy')
+    const idle = runMenuTabs(launchpadMenu(dockerView([dockerStep('db', 'idle')])))
+    expect(idle.find((tab) => tab.id === 'docker')?.dot).toBeNull()
+  })
+
+  it('opens on the tab used last when it is still there, else the first; arrows wrap', () => {
+    const tabs = runMenuTabs(launchpadMenu(dockerView([dockerStep('db', 'idle')], {}, [step('web', 'idle')])))
+    expect(pickRunMenuTab(tabs, null)).toBe('commands')
+    expect(pickRunMenuTab(tabs, 'terminal')).toBe('terminal')
+    expect(pickRunMenuTab(runMenuTabs(null), 'docker')).toBe('terminal')
+    expect(stepRunMenuTab(tabs, 'commands', 'ArrowRight')).toBe('docker')
+    expect(stepRunMenuTab(tabs, 'commands', 'ArrowLeft')).toBe('terminal')
+    expect(stepRunMenuTab(tabs, 'terminal', 'ArrowRight')).toBe('commands')
+  })
+
+  it('tab names and headings are plain words — no command, path or setting', () => {
+    for (const tab of runMenuTabs(launchpadMenu(dockerView([dockerStep('db', 'idle')], {}, [step('web', 'idle')])))) {
+      expect(tab.label).toMatch(/^[A-Z][a-z]+$/)
+      expect(tab.title).not.toMatch(/[`/]|--|\.(yml|yaml|json)\b/)
+    }
+    for (const text of [RUN_MENU_TAB_STRINGS.keepRunning, RUN_MENU_TAB_STRINGS.keepRunningHint, RUN_MENU_TAB_STRINGS.runOnce, RUN_MENU_TAB_STRINGS.runOnceHint]) {
+      expect(text).not.toMatch(/[`/]|--/)
+    }
+  })
+})
+
+describe('Run all’s summary in the footer', () => {
+  it('says what it starts, in words', () => {
+    expect(runAllSummary(true, 4)).toBe('Docker and 4 commands')
+    expect(runAllSummary(true, 1)).toBe('Docker and 1 command')
+    expect(runAllSummary(true, 0)).toBe('Docker')
+    expect(runAllSummary(false, 3)).toBe('3 commands')
+    expect(runAllSummary(false, 0)).toBe('')
+    const menu = launchpadMenu(dockerView([dockerStep('db', 'idle')], {}, [step('web', 'idle'), step('api', 'idle')]))
+    expect(menu.runAll.summary).toBe('Docker and 2 commands')
   })
 })

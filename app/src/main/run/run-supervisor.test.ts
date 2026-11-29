@@ -1215,6 +1215,38 @@ describe('RunSupervisor — the Docker group', () => {
     expect(h.supervisor.state(T1).dockerNotices?.map((n) => n.kind)).toEqual(['migration-failed'])
   })
 
+  it("another thread's start clears this thread's Docker notices, since its containers stopped", async () => {
+    const h = dockerHarness()
+    h.docker.items = [{ kind: 'migration', name: 'Update database', run: { command: 'migrate', cwd: '/c' } }]
+    await h.supervisor.start(T1)
+    await flush()
+    h.ready.last('port:5432').settle('ready')
+    await flush()
+    h.terminals.exit(h.terminals.created.find((c) => c.command === 'migrate')!.terminalId, 1)
+    await flush()
+    // Positive first: the notice is there while T1's containers run.
+    expect(h.supervisor.state(T1).dockerNotices?.map((n) => n.kind)).toEqual(['migration-failed'])
+    h.docker.stopOthers = ['t1']
+    await h.supervisor.startDocker({ rootPath: ROOT, threadId: 't0' })
+    await flush()
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::docker:db`).status).toBe('stopped')
+    expect(h.supervisor.state(T1).dockerNotices).toBeUndefined()
+  })
+
+  it('Stop all clears the Docker notices', async () => {
+    const h = dockerHarness()
+    h.docker.items = [{ kind: 'migration', name: 'Update database', run: { command: 'migrate', cwd: '/c' } }]
+    await h.supervisor.start(T1)
+    await flush()
+    h.ready.last('port:5432').settle('ready')
+    await flush()
+    h.terminals.exit(h.terminals.created.find((c) => c.command === 'migrate')!.terminalId, 1)
+    await flush()
+    expect(h.supervisor.state(T1).dockerNotices).toHaveLength(1)
+    await h.supervisor.stop(T1)
+    expect(h.supervisor.state(T1).dockerNotices).toBeUndefined()
+  })
+
   it('a service that stops right after the switch shows its last lines and offers a reset', async () => {
     const h = dockerHarness()
     await h.supervisor.start(T1)

@@ -53,6 +53,26 @@ function button(label: string, className: string, title?: string): HTMLButtonEle
   return node
 }
 
+function icon(name: string, size: string): HTMLElement {
+  const glyph = document.createElement('fl-icon')
+  glyph.setAttribute('name', name)
+  glyph.setAttribute('size', size)
+  return glyph
+}
+
+function dotFor(tone: RunDotTone): HTMLElement {
+  const dot = el('span', tone === 'off' ? 'fl-compose-dot off' : 'fl-compose-dot')
+  if (tone !== 'off') dot.style.background = TONE[tone]
+  return dot
+}
+
+/** A small uppercase heading with a hint on the right ("own data", "1.3 GB in all"). */
+function sectionHead(text: string, hint: string): HTMLElement {
+  const row = el('div', 'fl-compose-heading-row')
+  row.append(el('span', 'fl-compose-heading', text), el('span', 'fl-compose-hint', hint))
+  return row
+}
+
 export class ComposePanel {
   readonly #deps: ComposePanelDeps
   #element: HTMLElement | null = null
@@ -68,6 +88,10 @@ export class ComposePanel {
   #seq = 0
   #timer: ReturnType<typeof setInterval> | null = null
   #confirm: { close: () => void } | null = null
+  /** The services Flow leaves alone are shown, not just counted. */
+  #foldOpen = false
+  /** Closes the More menu when it is open. */
+  #more: (() => void) | null = null
   /** Open the reset confirm as soon as the first read lands. */
   #resetOnRead = false
 
@@ -114,6 +138,7 @@ export class ComposePanel {
   }
 
   close(): void {
+    this.#closeMore()
     this.#confirm?.close()
     if (this.#timer !== null) clearInterval(this.#timer)
     this.#timer = null
@@ -196,6 +221,7 @@ export class ComposePanel {
   #render(): void {
     const root = this.#element
     if (root === null) return
+    this.#closeMore()
     root.textContent = ''
     root.tabIndex = -1
     const card = el('section', 'fl-compose-card')
@@ -206,81 +232,154 @@ export class ComposePanel {
     const data = this.#data
     this.#face = data === null ? null : composePanelFace(this.#title, data)
     const face = this.#face
-    const untitled = `${COMPOSE_PANEL_STRINGS.title} · ${this.#title ?? COMPOSE_PANEL_STRINGS.untitled}`
-    titles.appendChild(el('div', 'fl-compose-title', face?.title ?? untitled))
-    const status = el('div', 'fl-compose-status')
-    if (face !== null) {
-      const dot = el('span', 'fl-compose-dot')
-      dot.style.background = face.live ? TONE.ok : TONE.off
-      status.append(dot, document.createTextNode(face.status))
-    } else {
-      status.textContent =
+    titles.appendChild(el('div', 'fl-compose-title', COMPOSE_PANEL_STRINGS.title))
+    const subtitle = el('div', 'fl-compose-status')
+    if (face !== null) subtitle.textContent = face.subtitle
+    else
+      subtitle.textContent =
         this.#state === 'loading' ? COMPOSE_PANEL_STRINGS.loading : this.#state === 'none' ? COMPOSE_PANEL_STRINGS.none : COMPOSE_PANEL_STRINGS.failed
+    titles.appendChild(subtitle)
+    head.appendChild(titles)
+    if (face !== null) {
+      const pill = el('span', `fl-compose-pill${face.pill.tone === 'ok' ? ' ok' : ''}`, face.pill.label)
+      head.appendChild(pill)
     }
-    titles.appendChild(status)
     const close = button('', 'fl-compose-close', COMPOSE_PANEL_STRINGS.close)
     close.setAttribute('aria-label', COMPOSE_PANEL_STRINGS.close)
-    const glyph = document.createElement('fl-icon')
-    glyph.setAttribute('name', 'close')
-    glyph.setAttribute('size', '12')
-    close.appendChild(glyph)
+    close.appendChild(icon('close', '12'))
     close.addEventListener('click', () => this.close())
-    head.append(titles, close)
+    head.appendChild(close)
     card.appendChild(head)
 
     if (face === null) return
 
-    const services = el('div', 'fl-compose-block')
-    services.appendChild(el('div', 'fl-compose-heading', COMPOSE_PANEL_STRINGS.servicesHeading))
-    const grid = el('div', 'fl-compose-services')
-    for (const row of face.services) {
-      const cell = el('div', 'fl-compose-service')
-      const dot = el('span', 'fl-compose-dot')
-      dot.style.background = TONE[row.tone]
-      cell.append(dot, el('span', 'fl-compose-name', row.name), el('span', 'fl-compose-muted', row.state))
-      grid.appendChild(cell)
+    // THIS THREAD'S SERVICES: one per line, with its state.
+    if (face.services.length > 0) {
+      card.appendChild(sectionHead(COMPOSE_PANEL_STRINGS.servicesHeading, COMPOSE_PANEL_STRINGS.servicesHint))
+      const list = el('div', 'fl-compose-rows')
+      for (const row of face.services) {
+        const line = el('div', 'fl-compose-row')
+        line.append(dotFor(row.tone), el('span', 'fl-compose-name', row.name), el('span', 'fl-compose-muted', row.state))
+        list.appendChild(line)
+      }
+      card.appendChild(list)
     }
-    services.appendChild(grid)
-    for (const note of face.notes) services.appendChild(el('p', 'fl-compose-note', note))
-    card.appendChild(services)
 
-    const volumes = el('div', 'fl-compose-block')
-    const volumesHead = el('div', 'fl-compose-heading-row')
-    volumesHead.appendChild(el('span', 'fl-compose-heading', face.dataHeading))
-    if (face.total !== null) volumesHead.appendChild(el('span', 'fl-compose-muted', face.total))
-    volumes.appendChild(volumesHead)
-    if (face.noData !== null) volumes.appendChild(el('p', 'fl-compose-note', face.noData))
-    const list = el('div', 'fl-compose-volumes')
+    // DATA: what this thread keeps, with sizes — or a line saying when it is made.
+    card.appendChild(sectionHead(COMPOSE_PANEL_STRINGS.dataBoxHeading, face.total ?? (face.volumes.length === 0 ? COMPOSE_PANEL_STRINGS.dataNone : '')))
+    const box = el('div', 'fl-compose-data')
+    if (face.noData !== null) box.appendChild(el('p', 'fl-compose-note', face.noData))
     for (const row of face.volumes) {
       const line = el('div', 'fl-compose-volume')
       line.append(el('span', 'fl-compose-name', row.label), el('span', 'fl-compose-size', row.size))
-      list.appendChild(line)
+      box.appendChild(line)
     }
-    if (face.volumes.length > 0) volumes.appendChild(list)
-    if (face.sharedNote !== null) volumes.appendChild(el('p', 'fl-compose-note', face.sharedNote))
-    card.appendChild(volumes)
+    if (face.sharedNote !== null) box.appendChild(el('p', 'fl-compose-note', face.sharedNote))
+    card.appendChild(box)
+
+    // The services Flow leaves alone: one folded line, opened to their reasons.
+    if (face.leftAlone !== null) {
+      const fold = button('', 'fl-compose-fold')
+      fold.setAttribute('aria-expanded', this.#foldOpen ? 'true' : 'false')
+      fold.append(icon(this.#foldOpen ? 'chevron-down' : 'chevron-right', '10'), el('span', 'fl-compose-name', face.leftAlone.summary))
+      fold.addEventListener('click', () => {
+        this.#foldOpen = !this.#foldOpen
+        this.#render()
+        this.#element?.querySelector<HTMLElement>('.fl-compose-fold')?.focus()
+      })
+      card.appendChild(fold)
+      if (this.#foldOpen) {
+        for (const group of face.leftAlone.groups) {
+          const reason = el('p', 'fl-compose-reason')
+          reason.append(el('span', 'fl-compose-reason-names', group.services.join(', ')), document.createTextNode(group.reason))
+          card.appendChild(reason)
+        }
+      }
+    }
 
     if (face.problem !== null) card.appendChild(el('p', 'fl-compose-error', face.problem))
     if (this.#error !== null) card.appendChild(el('p', 'fl-compose-error', this.#error))
 
+    // ONE MAIN BUTTON that follows the state, and More for the data.
     const foot = el('div', 'fl-compose-foot')
-    const restart = button(face.restart.label, 'fl-run-btn', face.restart.title)
-    restart.disabled = this.#busy
-    restart.addEventListener('click', () => {
+    const main = button(face.restart.label, 'fl-run-btn primary', face.restart.title)
+    main.prepend(icon(face.live ? 'refresh' : 'play', '12'))
+    main.disabled = this.#busy
+    main.addEventListener('click', () => {
       const threadId = this.#threadId
       const run = this.#deps.api.run
       if (threadId === null || run === undefined) return
       this.#act(() => run.restartThreadDocker({ threadId }))
     })
-    const grow = el('span', 'fl-compose-grow')
-    const reset = button(COMPOSE_PANEL_STRINGS.reset, 'fl-run-btn', COMPOSE_PANEL_STRINGS.resetTitle)
-    reset.disabled = this.#busy || !face.canRemove
-    reset.addEventListener('click', () => this.#openConfirm('reset'))
-    const del = button(COMPOSE_PANEL_STRINGS.delete, 'fl-run-btn danger', COMPOSE_PANEL_STRINGS.deleteTitle)
-    del.disabled = this.#busy || !face.canRemove
-    del.addEventListener('click', () => this.#openConfirm('delete'))
-    foot.append(restart, grow, reset, del)
+    foot.append(main, el('span', 'fl-compose-grow'))
+    if (face.canRemove) {
+      const more = button(COMPOSE_PANEL_STRINGS.more, 'fl-run-btn', COMPOSE_PANEL_STRINGS.moreTitle)
+      more.appendChild(icon('chevron-down', '10'))
+      more.setAttribute('aria-haspopup', 'menu')
+      more.disabled = this.#busy
+      more.addEventListener('click', (event) => {
+        event.stopPropagation()
+        this.#openMore(more)
+      })
+      foot.appendChild(more)
+    }
     card.appendChild(foot)
+  }
+
+  /** More: Reset data… and Delete data…, each with what it does. */
+  #openMore(anchor: HTMLElement): void {
+    this.#closeMore()
+    const card = anchor.closest('.fl-compose-card')
+    if (!(card instanceof HTMLElement)) return
+    const menu = el('div', 'fl-compose-menu')
+    menu.setAttribute('role', 'menu')
+    const item = (label: string, detail: string, danger: boolean, onPick: () => void): HTMLButtonElement => {
+      const node = button('', `fl-compose-menu-item${danger ? ' danger' : ''}`)
+      node.setAttribute('role', 'menuitem')
+      node.append(el('span', 'fl-compose-menu-label', label), el('span', 'fl-compose-menu-detail', detail))
+      node.addEventListener('click', () => {
+        this.#closeMore()
+        onPick()
+      })
+      return node
+    }
+    const items = [
+      item(COMPOSE_PANEL_STRINGS.reset, COMPOSE_PANEL_STRINGS.resetDetail, false, () => this.#openConfirm('reset')),
+      item(COMPOSE_PANEL_STRINGS.delete, COMPOSE_PANEL_STRINGS.deleteDetail, true, () => this.#openConfirm('delete')),
+    ]
+    menu.append(...items)
+    const cardBox = card.getBoundingClientRect()
+    const anchorBox = anchor.getBoundingClientRect()
+    menu.style.right = `${cardBox.right - anchorBox.right}px`
+    menu.style.bottom = `${cardBox.bottom - anchorBox.top + 4}px`
+    card.appendChild(menu)
+    const onDown = (event: MouseEvent): void => {
+      if (!(event.target instanceof Node) || !menu.contains(event.target)) this.#closeMore()
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        this.#closeMore()
+        anchor.focus()
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        const at = items.indexOf(document.activeElement as HTMLButtonElement)
+        const next = event.key === 'ArrowDown' ? (at + 1) % items.length : (at - 1 + items.length) % items.length
+        items[next]?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onDown, true)
+    menu.addEventListener('keydown', onKey)
+    this.#more = () => {
+      document.removeEventListener('mousedown', onDown, true)
+      menu.remove()
+    }
+    items[0]?.focus()
+  }
+
+  #closeMore(): void {
+    this.#more?.()
+    this.#more = null
   }
 
   /** The confirm before Reset data / Delete data: what goes and its size. Cancel has the keyboard. */
@@ -368,12 +467,45 @@ function injectComposeStyles(): void {
     }
     .fl-compose:focus { outline: none; }
     .fl-compose-card {
-      width: min(640px, 100%); box-sizing: border-box; padding: var(--fl-space-lg);
-      display: flex; flex-direction: column; gap: var(--fl-space-md);
+      position: relative; width: min(480px, 100%); box-sizing: border-box; padding: var(--fl-space-md) 0 var(--fl-space-md);
+      display: flex; flex-direction: column; gap: 2px;
       background: var(--fl-color-surface); border: var(--fl-border-width) solid var(--fl-color-border);
       border-radius: var(--fl-radius-md);
     }
-    .fl-compose-head { display: flex; align-items: flex-start; gap: var(--fl-space-sm); }
+    .fl-compose-head { display: flex; align-items: flex-start; gap: var(--fl-space-sm); padding: 0 var(--fl-space-md) var(--fl-space-sm); }
+    .fl-compose-pill {
+      flex: none; margin-top: 1px; padding: 2px 8px; border-radius: 999px; font-size: var(--fl-text-caption-size);
+      background: var(--fl-color-surface-raised); color: var(--fl-color-text-secondary); white-space: nowrap;
+    }
+    .fl-compose-pill.ok { color: var(--fl-color-success); }
+    .fl-compose-hint { color: var(--fl-color-text-secondary); font-size: var(--fl-text-caption-size); }
+    .fl-compose-rows { display: flex; flex-direction: column; }
+    .fl-compose-row { display: flex; align-items: center; gap: var(--fl-space-sm); min-height: 32px; padding: 0 var(--fl-space-md); }
+    .fl-compose-dot.off { background: transparent; border: 1.5px solid var(--fl-color-text-secondary); box-sizing: border-box; }
+    .fl-compose-data {
+      display: flex; flex-direction: column; gap: 2px; margin: 4px var(--fl-space-md) 0; padding: var(--fl-space-sm) var(--fl-space-md);
+      border: var(--fl-border-width) solid var(--fl-color-border); border-radius: var(--fl-radius-md);
+    }
+    .fl-compose-fold {
+      display: flex; align-items: center; gap: var(--fl-space-sm); margin-top: var(--fl-space-md); padding: var(--fl-space-sm) var(--fl-space-md);
+      border: none; border-top: var(--fl-border-width) solid var(--fl-color-border); background: transparent; cursor: pointer; text-align: left;
+      font: inherit; font-size: var(--fl-text-caption-size); color: var(--fl-color-text-secondary);
+    }
+    .fl-compose-fold:hover, .fl-compose-fold:focus-visible { color: var(--fl-color-text); outline: none; }
+    .fl-compose-reason { margin: 0; padding: 2px var(--fl-space-md) var(--fl-space-sm) 34px; font-size: var(--fl-text-caption-size); line-height: 1.55; color: var(--fl-color-text-secondary); }
+    .fl-compose-reason-names { display: block; color: var(--fl-color-text); }
+    .fl-compose-menu {
+      position: absolute; z-index: 2; width: 220px; padding: 4px; display: flex; flex-direction: column; gap: 1px;
+      background: var(--fl-color-surface-raised); border: var(--fl-border-width) solid var(--fl-color-border); border-radius: var(--fl-radius-md);
+      box-shadow: var(--fl-shadow-md, 0 8px 24px rgba(0, 0, 0, 0.35));
+    }
+    .fl-compose-menu-item {
+      display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 6px 10px; border: none; border-radius: var(--fl-radius-sm);
+      background: transparent; color: var(--fl-color-text); font: inherit; text-align: left; cursor: pointer;
+    }
+    .fl-compose-menu-item:hover, .fl-compose-menu-item:focus-visible { background: var(--fl-color-surface-selected); outline: none; }
+    .fl-compose-menu-item.danger .fl-compose-menu-label { color: var(--fl-color-error); }
+    .fl-compose-menu-detail { font-size: var(--fl-text-caption-size); color: var(--fl-color-text-secondary); }
     .fl-compose-titles { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
     .fl-compose-title { font-weight: var(--fl-text-ui-weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .fl-compose-status { display: inline-flex; align-items: center; gap: var(--fl-space-xs); color: var(--fl-color-text-secondary); font-size: var(--fl-text-caption-size); }
@@ -386,8 +518,11 @@ function injectComposeStyles(): void {
       display: flex; flex-direction: column; gap: var(--fl-space-sm); padding: var(--fl-space-md);
       background: var(--fl-color-bg); border: var(--fl-border-width) solid var(--fl-color-border); border-radius: var(--fl-radius-md);
     }
-    .fl-compose-heading { color: var(--fl-color-text-secondary); font-size: var(--fl-text-caption-size); font-weight: var(--fl-text-ui-weight-medium); }
-    .fl-compose-heading-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--fl-space-sm); }
+    .fl-compose-heading {
+      color: var(--fl-color-text-secondary); font-size: var(--fl-text-caption-size); font-weight: var(--fl-text-ui-weight-medium);
+      text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    .fl-compose-heading-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--fl-space-sm); padding: var(--fl-space-sm) var(--fl-space-md) 4px; }
     .fl-compose-services { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: var(--fl-space-xs) var(--fl-space-md); }
     .fl-compose-service { display: flex; align-items: center; gap: var(--fl-space-sm); min-width: 0; }
     .fl-compose-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
@@ -398,7 +533,8 @@ function injectComposeStyles(): void {
     .fl-compose-size { flex: none; color: var(--fl-color-text-secondary); font-variant-numeric: tabular-nums; }
     .fl-compose-note { margin: 0; color: var(--fl-color-text-secondary); font-size: var(--fl-text-caption-size); line-height: 1.5; }
     .fl-compose-error { margin: 0; color: var(--fl-color-error); font-size: var(--fl-text-caption-size); line-height: 1.5; }
-    .fl-compose-foot { display: flex; align-items: center; gap: var(--fl-space-sm); flex-wrap: wrap; }
+    .fl-compose-foot { display: flex; align-items: center; gap: var(--fl-space-sm); flex-wrap: wrap; padding: var(--fl-space-md) var(--fl-space-md) 0; }
+    .fl-compose-card > .fl-compose-error { padding: 4px var(--fl-space-md) 0; }
     .fl-compose-grow { flex: 1; }
     .fl-run-btn.danger { color: var(--fl-color-error); }
     .fl-run-btn.danger-fill { background: var(--fl-color-error); border-color: var(--fl-color-error); color: var(--fl-color-on-accent); font-weight: var(--fl-text-ui-weight-medium); }

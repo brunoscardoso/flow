@@ -62,7 +62,6 @@ import {
   type SidebarViewOptions,
 } from './sidebar-view-options'
 import { threadDeleteNotice, type ThreadDeleteSubject } from './thread-sidebar-delete-notice'
-import { LiveDataTracker, threadDataFace } from './thread-data-state'
 import { canOfferWorktree, worktreeActionNotice } from './worktree-outcome'
 import { askCarryInline } from './carry-menu-view'
 import { prepareThreadWorktree } from './prepare-worktree-flow'
@@ -337,12 +336,6 @@ export class ThreadSidebar {
    *  switch (pane display) and the collapse mode (`#listWrap.hidden`) hide the
    *  list that way, so one observer covers both reveal paths. */
   #revealObserver: IntersectionObserver | null = null
-  /**
-   * Whose own Docker data is live — the row's "Data running" mark. Read only
-   * while the list is on screen, and only after a Run change that touches a
-   * Docker service (thread-data-state.ts).
-   */
-  #liveData: LiveDataTracker | null = null
   /** Whether the "Archived" section is expanded. */
   /** Each project's order + archive answer, read once and remembered. */
   readonly #viewOptions = new Map<string, SidebarViewOptions>()
@@ -655,19 +648,8 @@ export class ThreadSidebar {
     // The resume side of the hidden-defer (#1696): the observer intersects on
     // the hidden→visible transition — rail switch back to Threads, sidebar
     // reopen, or collapse-mode expand — and settles the one owed refresh.
-    if (api.run?.liveThreads !== undefined) {
-      this.#liveData = new LiveDataTracker({
-        read: () => api.run?.liveThreads() ?? Promise.resolve([]),
-        isVisible: () => this.#listWrap.offsetParent !== null,
-        onChange: () => this.#list.refresh(),
-      })
-      const tracker = this.#liveData
-      const off = api.run?.onUpdated((state) => tracker.runUpdated(state))
-      if (off !== undefined) this.#unsubscribes.push(off)
-    }
     this.#revealObserver = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return
-      this.#liveData?.shown()
       if (this.#refreshOwedWhileHidden) {
         void this.refresh()
       }
@@ -941,8 +923,6 @@ export class ThreadSidebar {
     this.#closeMenu()
     this.#revealObserver?.disconnect()
     this.#revealObserver = null
-    this.#liveData?.dispose()
-    this.#liveData = null
     if (this.#searchTimer !== null) {
       window.clearTimeout(this.#searchTimer)
     }
@@ -1549,28 +1529,6 @@ export class ThreadSidebar {
       'background:var(--fl-color-accent-muted)',
       'white-space:nowrap',
     ].join(';')
-    return tag
-  }
-
-  /** The green dot and "Data running" — only on the thread whose own Docker data is live. */
-  #dataTag(thread: ThreadSummary): HTMLElement | null {
-    const face = this.#liveData === null ? null : threadDataFace(thread.id, this.#liveData.live)
-    if (face === null) return null
-    const tag = document.createElement('span')
-    tag.className = 'fl-row-data'
-    tag.title = face.title
-    tag.style.cssText = [
-      'flex:none',
-      'display:inline-flex',
-      'align-items:center',
-      'gap:4px',
-      'font-size:var(--fl-text-caption-size)',
-      'color:var(--fl-color-text-secondary)',
-      'white-space:nowrap',
-    ].join(';')
-    const dot = document.createElement('span')
-    dot.style.cssText = 'width:6px;height:6px;border-radius:50%;background:var(--fl-color-success);flex:none;'
-    tag.append(dot, document.createTextNode(face.label))
     return tag
   }
 
@@ -2212,8 +2170,6 @@ export class ThreadSidebar {
     rowEl.appendChild(title)
     const runningTag = this.#runningTag(thread)
     if (runningTag !== null) rowEl.appendChild(runningTag)
-    const dataTag = this.#dataTag(thread)
-    if (dataTag !== null) rowEl.appendChild(dataTag)
     const threadTag = this.#projectTag(thread.projectRoot)
     if (threadTag !== null) rowEl.appendChild(threadTag)
     const mark = this.#contextIndicator(thread)

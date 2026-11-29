@@ -457,6 +457,7 @@ export class RunSupervisor {
     }
     run.generation += 1
     for (const step of run.steps) this.#stopStep(run, step)
+    this.#clearDockerNotices(run)
     return this.#snapshot(run)
   }
 
@@ -610,7 +611,20 @@ export class RunSupervisor {
       for (const step of run.steps) {
         if (step.step.docker !== undefined) this.#stopStep(run, step)
       }
+      this.#clearDockerNotices(run)
     }
+  }
+
+  /**
+   * The Docker notices describe the last start of this conversation's
+   * containers. Once those containers stop, a notice about them is no longer
+   * true, so the Docker tab shows only what is true now.
+   */
+  #clearDockerNotices(run: ScopeRun): void {
+    if (run.dockerNotices.length === 0 && !run.offerOpenDocker) return
+    run.dockerNotices = []
+    run.offerOpenDocker = false
+    this.#report(run)
   }
 
   /**

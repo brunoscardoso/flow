@@ -25,10 +25,12 @@ export function projectRowName(win: Page, index: number) {
   return projectRows(win).nth(index).locator('.fl-run-menu-grow')
 }
 
-/** Open the Run menu (closing it first if it is open). */
+/** Open the Run menu (closing it first if it is open), on its Terminal tab when it has tabs. */
 export async function openRunMenu(win: Page): Promise<void> {
   if ((await runMenu(win).count()) > 0) await win.keyboard.press('Escape')
   await runPill(win).click()
+  const terminalTab = win.locator('.fl-run-menu [data-menu-tab="terminal"]')
+  if ((await terminalTab.count()) > 0) await terminalTab.click()
 }
 
 /**

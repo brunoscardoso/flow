@@ -44,6 +44,12 @@ import { baseName } from '../project-label'
 import {
   askAgentPrompt,
   launchpadMenu,
+  pickRunMenuTab,
+  runMenuTabs,
+  stepRunMenuTab,
+  RUN_MENU_TAB_STRINGS,
+  type RunMenuTab,
+  type RunMenuTabId,
   moveMenuFocus,
   onceAsk,
   pendingTabAction,
@@ -52,6 +58,7 @@ import {
   RUN_STRINGS,
   type DockerMenuGroup,
   type DockerNoticeFace,
+  type LaunchpadMenu,
   type LaunchpadMenuEntry,
   type RunDotTone,
   type RunMenuStepRow,
@@ -125,6 +132,8 @@ export class RunGroupView {
    * asked when the menu opens (allowed-pattern #17), cleared with the scope.
    */
   #dockerElsewhere: RunDockerElsewhere | null = null
+  /** The Run menu's tab used last: the menu opens on it again. */
+  #menuTab: RunMenuTabId | null = null
 
   constructor(deps: RunGroupDeps) {
     injectRunStyles()
@@ -600,24 +609,100 @@ export class RunGroupView {
       return node
     }
 
+    // Where the drawing helpers put rows: the menu itself, or the open tab's body.
+    let target: HTMLElement = element
+    // The tabs drawn now, and the open one — read by the keyboard handler.
+    let tabs: RunMenuTab[] = []
+    let activeTab: RunMenuTabId = 'terminal'
+    let tabButtons: HTMLButtonElement[] = []
+
+    // THE MENU, ONE TAB AT A TIME: a tab bar (when there is more than one
+    // tab), the open tab's rows, and a footer every tab shares — Run all and
+    // the whole-Run actions. It used to be every section at once, and grew
+    // past short windows.
     const drawMain = (): void => {
       element.textContent = ''
       buttons = []
       filter = null
+      target = element
+      const hasRun = this.#deps.api.run !== undefined && this.#view !== null
+      const face = hasRun ? pillFace(this.#view) : null
+      const menu = hasRun && face !== null && face.mode !== 'set-up' ? launchpadMenu(this.#view, this.#dockerElsewhere) : null
+      tabs = runMenuTabs(menu)
+      activeTab = pickRunMenuTab(tabs, this.#menuTab)
+      element.classList.toggle('tabbed', tabs.length > 1)
+      tabButtons = []
+      if (tabs.length > 1) {
+        const bar = document.createElement('div')
+        bar.className = 'fl-run-menu-tabs'
+        bar.setAttribute('role', 'tablist')
+        bar.setAttribute('aria-label', RUN_MENU_TAB_STRINGS.tabs)
+        for (const tab of tabs) {
+          const press = document.createElement('button')
+          press.type = 'button'
+          press.className = 'fl-run-menu-tab'
+          press.setAttribute('role', 'tab')
+          press.dataset['menuTab'] = tab.id
+          press.title = tab.title
+          press.tabIndex = -1
+          const on = tab.id === activeTab
+          press.classList.toggle('on', on)
+          press.setAttribute('aria-selected', on ? 'true' : 'false')
+          if (tab.dot !== null) {
+            const dot = document.createElement('span')
+            dot.className = 'fl-run-menu-tab-dot'
+            dot.style.background = RUN_TONE_COLOR[tab.dot]
+            press.appendChild(dot)
+          }
+          press.append(document.createTextNode(tab.label))
+          if (tab.count !== null) {
+            const count = document.createElement('span')
+            count.className = 'fl-run-menu-tab-count'
+            count.textContent = String(tab.count)
+            press.appendChild(count)
+          }
+          press.addEventListener('click', (event) => {
+            event.stopPropagation()
+            openTab(tab.id)
+            tabButtons.find((node) => node.dataset['menuTab'] === tab.id)?.focus()
+          })
+          tabButtons.push(press)
+          bar.appendChild(press)
+        }
+        element.appendChild(bar)
+      }
+      const body = document.createElement('div')
+      body.className = 'fl-run-menu-body'
+      body.setAttribute('role', tabs.length > 1 ? 'tabpanel' : 'group')
+      element.appendChild(body)
+      target = body
+      if (activeTab === 'terminal') drawTerminals()
+      else if (menu !== null && activeTab === 'commands') drawCommands(menu)
+      else if (menu !== null && activeTab === 'docker' && menu.docker !== null) drawDocker(menu.docker)
+      target = element
+      if (hasRun && face !== null) drawFooter(menu)
+    }
+
+    const openTab = (id: RunMenuTabId): void => {
+      this.#menuTab = id
+      drawMain()
+    }
+
+    const drawTerminals = (): void => {
       const terminals = this.#deps.terminals()
       const shortcut = document.createElement('span')
       shortcut.className = 'fl-run-menu-shortcut'
       shortcut.textContent = NEW_TERMINAL_SHORTCUT
-      element.appendChild(heading(RUN_MENU_TERMINAL_STRINGS.heading, shortcut))
+      target.appendChild(heading(RUN_MENU_TERMINAL_STRINGS.heading, shortcut))
       if (terminals.mode === 'single') {
         const add = row('new-terminal', 'fl-run-menu-item small', () => {
           close()
           this.#deps.openTerminal(null)
         })
         add.append(icon('plus', '12'), document.createTextNode(RUN_MENU_TERMINAL_STRINGS.newTerminal))
-        element.appendChild(add)
+        target.appendChild(add)
       } else {
-        for (const project of terminals.shown) element.appendChild(projectRow(project, terminals.conversationRoot))
+        for (const project of terminals.shown) target.appendChild(projectRow(project, terminals.conversationRoot))
         if (terminals.more > 0) {
           const more = row('more-projects', 'fl-run-menu-item small more', () => drawAll(''))
           more.setAttribute('aria-haspopup', 'menu')
@@ -628,12 +713,10 @@ export class RunGroupView {
           count.className = 'fl-run-menu-note'
           count.textContent = `${terminals.more} more`
           more.append(label, count, icon('chevron-right', '10'))
-          element.appendChild(more)
+          target.appendChild(more)
         }
       }
-      if (terminals.split !== null) element.appendChild(splitRowNode(terminals.split))
-      element.appendChild(divider())
-      drawRunSteps()
+      if (terminals.split !== null) target.appendChild(splitRowNode(terminals.split))
     }
 
     const divider = (): HTMLElement => {
@@ -642,54 +725,52 @@ export class RunGroupView {
       return node
     }
 
-    const drawRunSteps = (): void => {
-      // No Run for this panel (no project, or not read yet): terminals only.
-      if (this.#deps.api.run === undefined || this.#view === null) return
-      const face = pillFace(this.#view)
-      if (face.mode === 'set-up') {
-        const setUp = row('set-up', 'fl-run-menu-item small', () => {
-          close()
-          this.#toggleSetup()
-        })
-        setUp.title = RUN_STRINGS.setUpTitle
-        setUp.append(icon('settings', '12'), document.createTextNode(RUN_STRINGS.setUp))
-        element.appendChild(setUp)
-        return
+    const actOn = (entry: LaunchpadMenuEntry) => (): void => {
+      close()
+      if (entry.kind === 'once') this.#pressOnce(entry.key)
+      else if (entry.kind === 'run-all') this.#act((api, scope) => api.start({ scope }))
+      else if (entry.kind === 'reload-all') this.#act((api, scope) => api.reload({ scope }))
+      else if (entry.kind === 'stop-all') this.#act((api, scope) => api.stop({ scope }))
+      else this.#openSetup({ addOnce: entry.kind === 'add' })
+    }
+
+    // A heading with its short hint on the right ("Run all starts these").
+    const hinted = (text: string, hint: string): HTMLElement => {
+      const note = document.createElement('span')
+      note.className = 'fl-run-menu-head-hint'
+      note.textContent = hint
+      return heading(text, note)
+    }
+
+    // COMMANDS: what keeps running (Run all starts these), then what runs once.
+    const drawCommands = (menu: LaunchpadMenu): void => {
+      if (menu.local.length > 0) {
+        target.appendChild(hinted(RUN_MENU_TAB_STRINGS.keepRunning, RUN_MENU_TAB_STRINGS.keepRunningHint))
+        for (const local of menu.local) target.appendChild(stepRowNode(local))
       }
-      const menu = launchpadMenu(this.#view, this.#dockerElsewhere)
-      const act = (entry: LaunchpadMenuEntry) => (): void => {
-        close()
-        if (entry.kind === 'once') this.#pressOnce(entry.key)
-        else if (entry.kind === 'run-all') this.#act((api, scope) => api.start({ scope }))
-        else if (entry.kind === 'reload-all') this.#act((api, scope) => api.reload({ scope }))
-        else if (entry.kind === 'stop-all') this.#act((api, scope) => api.stop({ scope }))
-        else this.#openSetup({ addOnce: entry.kind === 'add' })
-      }
-      if (menu.docker !== null) {
-        drawDocker(menu.docker)
-        if (menu.local.length > 0) {
-          element.appendChild(heading(DOCKER_STRINGS.localHeading))
-          for (const local of menu.local) element.appendChild(stepRowNode(local))
-        }
-        element.appendChild(divider())
-      }
-      element.appendChild(heading(RUN_STRINGS.menuOnce, guideInfoButton('launchpad-menu', 'the Run menu')))
+      const once = hinted(RUN_MENU_TAB_STRINGS.runOnce, RUN_MENU_TAB_STRINGS.runOnceHint)
+      if (menu.local.length > 0) once.classList.add('spaced')
+      target.appendChild(once)
+      drawOnce(menu)
+    }
+
+    const drawOnce = (menu: LaunchpadMenu): void => {
       if (menu.empty) {
         const none = document.createElement('div')
         none.className = 'fl-run-menu-empty'
         none.textContent = RUN_STRINGS.noOnce
-        element.appendChild(none)
-        const add = row('add', 'fl-run-menu-item small', act({ kind: 'add' }))
+        target.appendChild(none)
+        const add = row('add', 'fl-run-menu-item small', actOn({ kind: 'add' }))
         add.append(icon('plus', '12'), document.createTextNode(RUN_STRINGS.addOnce))
-        element.appendChild(add)
+        target.appendChild(add)
       }
       for (const group of menu.groups) {
         const label = document.createElement('div')
         label.className = 'fl-run-menu-group'
         label.textContent = group.projectName
-        element.appendChild(label)
+        target.appendChild(label)
         for (const item of group.items) {
-          const node = row('once', 'fl-run-menu-item once', act({ kind: 'once', key: item.key }), item.disabled)
+          const node = row('once', 'fl-run-menu-item once', actOn({ kind: 'once', key: item.key }), item.disabled)
           node.title = item.title
           node.classList.toggle('running', item.running)
           const lead = icon(item.running ? 'spinner' : 'play', '12')
@@ -711,40 +792,59 @@ export class RunGroupView {
           command.textContent = item.detail
           text.append(nameLine, command)
           node.append(lead, text)
-          element.appendChild(node)
+          target.appendChild(node)
         }
       }
+    }
+
+    // THE FOOTER every tab shares: Run all, then small buttons for Reload
+    // all, Stop all, editing the setup and the guide. Before the Run is set
+    // up, the one row that sets it up.
+    const drawFooter = (menu: LaunchpadMenu | null): void => {
       element.appendChild(divider())
-      if (menu.runAll.shown) {
-        const runAll = row('run-all', 'fl-run-menu-item small', act({ kind: 'run-all' }), menu.runAll.disabled)
-        runAll.title = menu.runAll.title
-        runAll.append(icon('play', '12'), document.createTextNode(RUN_STRINGS.runAll))
-        element.appendChild(runAll)
-      }
-      if (menu.reloadAll) {
-        const reload = row('reload-all', 'fl-run-menu-item small', act({ kind: 'reload-all' }))
-        reload.title = RUN_STRINGS.reloadAllTitle
-        reload.append(icon('refresh', '12'), document.createTextNode(RUN_STRINGS.reloadAll))
-        element.appendChild(reload)
-      }
-      if (menu.stopAll) {
-        const stop = row('stop-all', 'fl-run-menu-item small', act({ kind: 'stop-all' }))
-        stop.title = RUN_STRINGS.stopAllTitle
-        stop.append(icon('square', '12'), document.createTextNode(RUN_STRINGS.stopAll))
-        element.appendChild(stop)
-      }
-      if (menu.docker?.manage === true) {
-        const manage = row('manage-containers', 'fl-run-menu-item small', () => {
+      if (menu === null) {
+        const setUp = row('set-up', 'fl-run-menu-item small', () => {
           close()
-          this.#openCompose()
+          this.#toggleSetup()
         })
-        manage.title = DOCKER_STRINGS.manageTitle
-        manage.append(icon('layers', '12'), document.createTextNode(DOCKER_STRINGS.manage))
-        element.appendChild(manage)
+        setUp.title = RUN_STRINGS.setUpTitle
+        setUp.append(icon('settings', '12'), document.createTextNode(RUN_STRINGS.setUp))
+        element.appendChild(setUp)
+        return
       }
-      const edit = row('edit', 'fl-run-menu-item small', act({ kind: 'edit' }))
-      edit.append(icon('settings', '12'), document.createTextNode(RUN_STRINGS.editLaunchpad))
-      element.appendChild(edit)
+      const foot = document.createElement('div')
+      foot.className = 'fl-run-menu-foot'
+      if (menu.runAll.shown) {
+        const runAll = row('run-all', 'fl-run-menu-item small fl-run-menu-foot-main', actOn({ kind: 'run-all' }), menu.runAll.disabled)
+        runAll.title = menu.runAll.title
+        const label = document.createElement('span')
+        label.className = 'fl-run-menu-grow'
+        label.textContent = RUN_MENU_TAB_STRINGS.runAll
+        runAll.appendChild(label)
+        if (menu.runAll.summary !== '') {
+          const note = document.createElement('span')
+          note.className = 'fl-run-menu-note'
+          note.textContent = menu.runAll.summary
+          runAll.appendChild(note)
+        }
+        foot.appendChild(runAll)
+      } else {
+        const space = document.createElement('span')
+        space.className = 'fl-run-menu-grow'
+        foot.appendChild(space)
+      }
+      const small = (kind: string, name: string, title: string, onPick: () => void): HTMLButtonElement => {
+        const press = row(kind, 'fl-run-icon-btn', onPick)
+        press.title = title
+        press.setAttribute('aria-label', title)
+        press.append(icon(name, '12'))
+        return press
+      }
+      if (menu.reloadAll) foot.appendChild(small('reload-all', 'refresh', RUN_STRINGS.reloadAllTitle, actOn({ kind: 'reload-all' })))
+      if (menu.stopAll) foot.appendChild(small('stop-all', 'square', RUN_STRINGS.stopAllTitle, actOn({ kind: 'stop-all' })))
+      foot.appendChild(small('edit', 'settings', RUN_STRINGS.editLaunchpad, actOn({ kind: 'edit' })))
+      foot.appendChild(guideInfoButton('launchpad-menu', 'the Run menu'))
+      element.appendChild(foot)
     }
 
     // ONE STEP AS A ROW: dot, name, and its port or status. Pressing it shows
@@ -756,8 +856,8 @@ export class RunGroupView {
       })
       node.title = step.title
       const dot = document.createElement('span')
-      dot.className = 'fl-run-menu-dot'
-      dot.style.background = RUN_TONE_COLOR[step.tone]
+      dot.className = step.tone === 'off' ? 'fl-run-menu-dot off' : 'fl-run-menu-dot'
+      if (step.tone !== 'off') dot.style.background = RUN_TONE_COLOR[step.tone]
       const name = document.createElement('span')
       name.className = 'fl-run-menu-grow'
       name.textContent = step.name
@@ -796,12 +896,15 @@ export class RunGroupView {
         press.type = 'button'
         press.className = 'fl-run-btn small'
         press.tabIndex = -1
-        press.textContent = notice.action === 'open-docker' ? DOCKER_STRINGS.openDocker : DOCKER_STRINGS.resetData
+        press.textContent =
+          notice.action === 'open-docker' ? DOCKER_STRINGS.openDocker : notice.action === 'show-output' ? DOCKER_STRINGS.showOutput : DOCKER_STRINGS.resetData
         press.addEventListener('click', (event) => {
           event.stopPropagation()
           close()
           if (notice.action === 'open-docker') this.#openDocker()
-          else this.#openCompose({ reset: true })
+          else if (notice.action === 'show-output') {
+            if (notice.outputTerminalId !== undefined) this.#deps.focusTerminal(notice.outputTerminalId)
+          } else this.#openCompose({ reset: true })
         })
         buttons.push(press)
         words.appendChild(press)
@@ -826,12 +929,12 @@ export class RunGroupView {
         names.textContent = group.serviceNames
         names.title = group.serviceNames
         head.append(label, names)
-        element.appendChild(head)
+        target.appendChild(head)
         if (group.sentence !== null) {
           const line = document.createElement('p')
           line.className = 'fl-run-docker-sentence'
           line.textContent = group.sentence
-          element.appendChild(line)
+          target.appendChild(line)
         }
         const primary = group.primary
         const start = row('start-docker', 'fl-run-menu-item small fl-run-docker-primary', () => {
@@ -840,8 +943,9 @@ export class RunGroupView {
         })
         start.title = primary.title
         start.append(icon(primary.icon, '12'), document.createTextNode(primary.label))
-        element.appendChild(start)
-        for (const notice of group.notices) element.appendChild(noticeNode(notice))
+        target.appendChild(start)
+        for (const notice of group.notices) target.appendChild(noticeNode(notice))
+        manageRow(group)
         return
       }
       if (group.liveHere) {
@@ -877,8 +981,8 @@ export class RunGroupView {
         tool('square', DOCKER_STRINGS.stopAllTitle, group.canStop, () => this.#eachDockerStep('stop')),
       )
       head.append(label, tools)
-      element.appendChild(head)
-      for (const service of group.services) element.appendChild(stepRowNode(service))
+      target.appendChild(head)
+      for (const service of group.services) target.appendChild(stepRowNode(service))
       for (const data of group.data) {
         const node = row('docker-data', 'fl-run-menu-item small step data', data.terminalId === null ? null : () => {
           close()
@@ -894,9 +998,22 @@ export class RunGroupView {
         note.className = 'fl-run-menu-note'
         note.textContent = data.note
         node.append(dot, name, note)
-        element.appendChild(node)
+        target.appendChild(node)
       }
-      for (const notice of group.notices) element.appendChild(noticeNode(notice))
+      for (const notice of group.notices) target.appendChild(noticeNode(notice))
+      manageRow(group)
+    }
+
+    const manageRow = (group: DockerMenuGroup): void => {
+      if (!group.manage) return
+      const manage = row('manage-containers', 'fl-run-menu-item small', () => {
+        close()
+        this.#openCompose()
+      })
+      manage.title = DOCKER_STRINGS.manageTitle
+      manage.append(icon('layers', '12'), document.createTextNode(DOCKER_STRINGS.manage))
+      target.appendChild(divider())
+      target.appendChild(manage)
     }
 
     // "More projects": the menu swaps to every project, with a filter box that
@@ -988,6 +1105,12 @@ export class RunGroupView {
         liveAnchor()?.focus()
         return
       }
+      if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && filter === null && tabs.length > 1) {
+        event.preventDefault()
+        openTab(stepRunMenuTab(tabs, activeTab, event.key))
+        tabButtons.find((node) => node.dataset['menuTab'] === activeTab)?.focus()
+        return
+      }
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
         // Home/End belong to the filter box while it has the keyboard.
         if (document.activeElement === filter && (event.key === 'Home' || event.key === 'End')) return
@@ -1035,11 +1158,19 @@ export class RunGroupView {
     document.body.appendChild(element)
     const width = element.getBoundingClientRect().width
     element.style.left = `${Math.max(4, Math.min(anchorBox.right - width, window.innerWidth - width - 4))}px`
-    element.style.top = `${anchorBox.bottom + 4}px`
-    const menuBox = element.getBoundingClientRect()
-    if (menuBox.bottom > window.innerHeight - 4 && anchorBox.top - menuBox.height - 4 >= 4) {
-      element.style.top = `${anchorBox.top - menuBox.height - 4}px`
-    }
+    // The menu is never taller than the room it opens into: below the pill,
+    // or above it when there is more room there. What does not fit scrolls
+    // inside the menu instead of running off the window.
+    const roomBelow = Math.max(0, window.innerHeight - anchorBox.bottom - 12)
+    const roomAbove = Math.max(0, anchorBox.top - 12)
+    const natural = element.getBoundingClientRect().height
+    const above = natural > roomBelow && roomAbove > roomBelow
+    const room = above ? roomAbove : roomBelow
+    element.style.maxHeight = `${room}px`
+    // Above: held by its bottom edge, so a redraw (the Docker answer arriving)
+    // grows it upward and never over the pill.
+    if (above) element.style.bottom = `${window.innerHeight - anchorBox.top + 4}px`
+    else element.style.top = `${anchorBox.bottom + 4}px`
     document.addEventListener('keydown', onKey, true)
     document.addEventListener('mousedown', onOutside, true)
     anchor.setAttribute('aria-expanded', 'true')
@@ -1213,6 +1344,34 @@ function injectRunStyles(): void {
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
       font-family: var(--fl-font-ui); font-size: var(--fl-text-ui-size);
     }
+    /* The menu scrolls as one; its sections keep their height instead of being squeezed. */
+    .fl-run-menu > * { flex-shrink: 0; }
+    .fl-run-menu-tabs {
+      display: flex; gap: 2px; padding: 2px; margin: 2px 2px 6px;
+      background: var(--fl-color-bg); border-radius: var(--fl-radius-md);
+    }
+    .fl-run-menu-tab {
+      flex: 1 1 0; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 5px 6px; border: none; border-radius: var(--fl-radius-sm); background: transparent; cursor: pointer;
+      font: inherit; font-size: var(--fl-text-caption-size); color: var(--fl-color-text-secondary); white-space: nowrap;
+    }
+    .fl-run-menu-tab:hover { color: var(--fl-color-text); }
+    .fl-run-menu-tab.on { background: var(--fl-color-surface-selected); color: var(--fl-color-text); }
+    .fl-run-menu-tab:focus-visible { outline: 2px solid var(--fl-color-focus-ring); outline-offset: -2px; }
+    .fl-run-menu-tab-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+    .fl-run-menu-tab-count {
+      font-size: 10px; line-height: 14px; padding: 0 5px; border-radius: 999px;
+      background: var(--fl-color-border); color: var(--fl-color-text-secondary);
+    }
+    /* One tab's rows. It keeps a steady height, so switching tabs does not make the menu jump. */
+    .fl-run-menu-body { display: flex; flex-direction: column; gap: 1px; }
+    .fl-run-menu-head-hint { text-transform: none; letter-spacing: 0; font-weight: 400; }
+    .fl-run-menu-head.spaced { margin-top: var(--fl-space-xs); }
+    .fl-run-menu.tabbed { min-width: 340px; }
+    /* Not started: a hollow ring, like the mockup — a filled grey dot read as "something". */
+    .fl-run-menu-dot.off { background: transparent; border: 1.5px solid var(--fl-color-text-secondary); box-sizing: border-box; }
+    .fl-run-menu-foot { display: flex; align-items: center; gap: 2px; }
+    .fl-run-menu-foot-main { flex: 1; min-width: 0; }
     .fl-run-menu-head {
       display: flex; align-items: center; justify-content: space-between;
       padding: var(--fl-space-xs) var(--fl-space-sm); color: var(--fl-color-text-secondary);

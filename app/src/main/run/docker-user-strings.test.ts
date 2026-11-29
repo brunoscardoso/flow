@@ -7,7 +7,6 @@ import type { RunDockerNotice, RunThreadData } from '../../shared/run-setup'
 import { COMPOSE_PANEL_STRINGS, composePanelFace, dataRemoveConfirm } from '../../renderer/terminal/compose-panel-model'
 import { KEPT_DATA_STRINGS, keptConfirm, keptRow, keptSection } from '../../renderer/settings/kept-data-model'
 import { DOCKER_STRINGS, dockerNoticeFace, switchSentence } from '../../renderer/terminal/run-group-model'
-import { THREAD_DATA_STRINGS } from '../../renderer/threads/thread-data-state'
 import { VOLUMES_LABEL, threadDeleteNotice, type ThreadDeleteSubject } from '../../renderer/threads/thread-sidebar-delete-notice'
 import { liveThread, removeThreadVolumes, emptyThreadData } from './compose-thread-store'
 import { DOCKER_UNAVAILABLE, type DockerRunner } from './docker-runner'
@@ -61,7 +60,6 @@ describe('the Docker data feature’s words on screen', () => {
       THREAD_DATA_SENTENCE,
       DOCKER_STRINGS,
       COMPOSE_PANEL_STRINGS,
-      THREAD_DATA_STRINGS,
       KEPT_DATA_STRINGS,
       KEPT_DATA_SENTENCE,
     }
