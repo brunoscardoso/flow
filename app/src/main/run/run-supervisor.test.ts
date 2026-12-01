@@ -20,7 +20,7 @@ import { describeCompose } from './compose-describe'
 import { LABEL_PROJECT, LABEL_THREAD, threadComposeOverride } from './compose-thread'
 import type { DockerRunner, DockerRunResult } from './docker-runner'
 import { GUARD_REFUSAL } from './migration-guard'
-import { attachDockerPlans, composeCreateArgs, createThreadDocker, dockerStepsFor, type DockerDataItem, type DockerGroupPlan, type DockerPrepareResult, type RunDockerPort } from './thread-docker'
+import { attachDockerPlans, buildFailedSentence, buildProgressSentence, composeCreateArgs, DOCKER_SENTENCE, coverLocalSteps, createThreadDocker, dockerPlansOf, dockerStepsFor, type DockerDataItem, type DockerGroupPlan, type DockerPrepareResult, type RunDockerPort } from './thread-docker'
 import { mkdtempSync, promises as fsp, rmSync, statSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -173,6 +173,9 @@ const NO_DOCKER: RunSupervisorDeps['docker'] = {
     throw new Error('this test runs no Docker group')
   },
   lastLines: async () => {
+    throw new Error('this test runs no Docker group')
+  },
+  waitReady: () => {
     throw new Error('this test runs no Docker group')
   },
   stopThread: async () => {
@@ -899,10 +902,10 @@ describe('RunSupervisor — the Docker group', () => {
     return {
       group: {
         projectRoot: ROOT, projectName: 'shop', threadId, checkout, services: ['db', 'web'], dataServices: ['db'],
-        volumes: plan.volumes.map((v) => v.name), unreadable: [], folded: [], notes: [],
+        volumes: plan.volumes.map((v) => v.name), unreadable: [], codeChoices: [], folded: [], notes: [],
       },
       plan,
-      target: { projectName: 'shop', checkout, composeFile: `${checkout}/compose.yaml`, projectOverride: null, overridePath: `/data/o/${threadId}.yml` },
+      target: { projectName: 'shop', checkout, composeFile: `${checkout}/compose.yaml`, projectOverride: null, overridePath: `/data/o/${threadId}.yml`, profiles: [] },
     }
   }
 
@@ -915,7 +918,7 @@ describe('RunSupervisor — the Docker group', () => {
         const entry = groupFor(scope.threadId)
         const resolution: RunResolution = {
           scope, scopeKey: runScopeKey(scope), project, places: [], once: [],
-          steps: [...dockerStepsFor(entry), ...local],
+          steps: [...dockerStepsFor(entry), ...coverLocalSteps(local, [entry])],
           docker: [entry.group],
         }
         attachDockerPlans(resolution, new Map([[ROOT, entry]]))
@@ -926,16 +929,25 @@ describe('RunSupervisor — the Docker group', () => {
 
   class FakeDockerPort implements RunDockerPort {
     calls: string[] = []
-    prepared: Array<{ threadId: string }> = []
+    prepared: Array<{ threadId: string; rebuild?: boolean }> = []
     result: DockerPrepareResult = { ok: true, projects: new Map([[ROOT, { ok: true, newVolumes: true }]]) }
     items: DockerDataItem[] = []
     stopOthers: string[] = []
     lines: string | null = 'FATAL: database files are incompatible with server'
     /** When set, every prepare waits for it — a switch still pulling images. */
     hold: Promise<void> | null = null
-    async prepare(input: { threadId: string; groups: DockerGroupPlan[]; beforeStop: (id: string) => void }): Promise<DockerPrepareResult> {
+    /** Images reported building while the switch runs. */
+    building: string[] = []
+    /** Build steps reported while the switch runs. */
+    progress: Array<[string, { step: number; total: number; line: string }]> = []
+    /** Services reported created before the images finish. */
+    early: string[] = []
+    async prepare(input: Parameters<RunDockerPort['prepare']>[0]): Promise<DockerPrepareResult> {
       this.calls.push(`prepare:${input.threadId}`)
-      this.prepared.push({ threadId: input.threadId })
+      this.prepared.push(input.rebuild === true ? { threadId: input.threadId, rebuild: true } : { threadId: input.threadId })
+      for (const service of this.building) input.onBuild?.(ROOT, service, true)
+      for (const [service, progress] of this.progress) input.onBuildProgress?.(ROOT, service, progress)
+      if (this.early.length > 0) input.onEarlyStart?.(ROOT, this.early)
       if (this.hold !== null) await this.hold
       for (const other of this.stopOthers) input.beforeStop(other)
       return this.result
@@ -943,6 +955,16 @@ describe('RunSupervisor — the Docker group', () => {
     async dataCommands(_plan: DockerGroupPlan, newVolumes: boolean): Promise<{ items: DockerDataItem[]; notice: string | null }> {
       this.calls.push(`data:${newVolumes}`)
       return { items: this.items, notice: null }
+    }
+    /** Where a controlled readiness wait is kept, so a test settles it like any other. */
+    ready: FakeReady | null = null
+    /** Services whose readiness the test settles (`docker:<service>`); the rest are ready at once. */
+    controlled = new Set(['db'])
+    waitReady(_plan: DockerGroupPlan, service: string): ReadyWait {
+      if (this.ready === null || !this.controlled.has(service)) return { result: Promise.resolve('ready'), cancel: () => undefined }
+      const wait = new ControlledWait(`docker:${service}`)
+      this.ready.waits.push(wait)
+      return wait
     }
     async lastLines(_plan: DockerGroupPlan, service: string): Promise<string | null> {
       this.calls.push(`logs:${service}`)
@@ -961,6 +983,7 @@ describe('RunSupervisor — the Docker group', () => {
     const terminals = new FakeTerminals()
     const ready = new FakeReady()
     const docker = new FakeDockerPort()
+    docker.ready = ready
     const supervisor = new RunSupervisor({ terminals, setups: dockerStore(setup), ready, scripts: NO_SCRIPTS, docker, now: () => clock.now })
     return { terminals, ready, docker, supervisor, clock }
   }
@@ -996,6 +1019,35 @@ describe('RunSupervisor — the Docker group', () => {
     expect(created.cwd).toBe('/repos/.shop-threads/t1')
     // A local step runs as always.
     expect(h.terminals.created.filter((c) => c.command === 'npm run dev')).toHaveLength(2)
+  })
+
+  it('starts what needs no build while the images build, shows each build step, and starts the rest after', async () => {
+    const h = dockerHarness()
+    let release: () => void = () => undefined
+    h.docker.hold = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    h.docker.building = ['web']
+    h.docker.progress = [['web', { step: 4, total: 9, line: 'RUN npm ci' }]]
+    h.docker.early = ['db']
+    await h.supervisor.startDocker(T1)
+    await flush()
+    // Positive first: the switch is still going …
+    expect(h.docker.calls.filter((c) => c.startsWith('prepare'))).toHaveLength(1)
+    // … db already has its tab, and web says where its build is.
+    const db = h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)
+    expect(db).not.toBeNull()
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:web`)).toBeNull()
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::docker:web`)).toMatchObject({
+      status: 'starting',
+      detail: buildProgressSentence({ step: 4, total: 9, line: 'RUN npm ci' }),
+    })
+    release()
+    await flush()
+    // web starts once the switch ends; db is not started a second time.
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:web`)).not.toBeNull()
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)).toBe(db)
+    expect(h.terminals.commands().filter((c) => c.includes('up --no-recreate db'))).toHaveLength(1)
   })
 
   it('Start Docker runs the switch for the Docker steps only — local steps are not started', async () => {
@@ -1036,6 +1088,25 @@ describe('RunSupervisor — the Docker group', () => {
     expect(h.docker.calls.filter((c) => c.startsWith('prepare')).length).toBe(before + 1)
   })
 
+  it('Rebuild while the services run stops them and starts them again with every image rebuilt', async () => {
+    const h = dockerHarness()
+    await h.supervisor.startDocker(T1)
+    await flush()
+    h.ready.last('docker:db').settle('ready')
+    await flush()
+    const db = h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)
+    // Positive first: the services run, and a plain press asks Docker nothing more.
+    expect(db).not.toBeNull()
+    await h.supervisor.startDocker(T1)
+    await flush()
+    expect(h.docker.prepared).toEqual([{ threadId: 't1' }])
+    // Rebuild goes through anyway: the old tab is retired and the switch rebuilds.
+    await h.supervisor.startDocker(T1, { rebuild: true })
+    await flush()
+    expect(h.docker.prepared).toEqual([{ threadId: 't1' }, { threadId: 't1', rebuild: true }])
+    expect(h.terminals.disposed).toContain(db)
+  })
+
   it('Run all after Start Docker starts the local steps and leaves the containers alone', async () => {
     const h = dockerHarness()
     await h.supervisor.startDocker(T1)
@@ -1057,6 +1128,126 @@ describe('RunSupervisor — the Docker group', () => {
     await h.supervisor.start(T1)
     await flush()
     expect(h.terminals.created.filter((c) => c.command === 'npm run dev')).toHaveLength(1)
+  })
+
+  it('Restart all on the Docker filter restarts only the Docker services; the commands keep running', async () => {
+    const h = dockerHarness()
+    await h.supervisor.start(T1)
+    await flush()
+    // Positive first: both kinds are going.
+    const dev = h.supervisor.terminalOf(T1, `${ROOT}::dev`)
+    const db = h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)
+    expect(dev).not.toBeNull()
+    expect(db).not.toBeNull()
+    const prepares = h.docker.calls.filter((c) => c.startsWith('prepare')).length
+    await h.supervisor.reloadKind(T1, 'docker')
+    await flush()
+    // Docker went through the switch again, with new terminals …
+    expect(h.docker.calls.filter((c) => c.startsWith('prepare')).length).toBe(prepares + 1)
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)).not.toBe(db)
+    // … and the command was left alone.
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::dev`)).toBe(dev)
+    expect(h.terminals.created.filter((c) => c.command === 'npm run dev')).toHaveLength(1)
+  })
+
+  it('Start all on the Commands filter starts only the commands, even before anything ran', async () => {
+    const h = dockerHarness()
+    await h.supervisor.reloadKind(T1, 'commands')
+    await flush()
+    expect(h.terminals.created.filter((c) => c.command === 'npm run dev')).toHaveLength(1)
+    expect(h.docker.calls.filter((c) => c.startsWith('prepare'))).toEqual([])
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)).toBeNull()
+  })
+
+  it('Stop all on the Commands filter stops only the commands', async () => {
+    const h = dockerHarness()
+    await h.supervisor.start(T1)
+    await flush()
+    const dev = h.supervisor.terminalOf(T1, `${ROOT}::dev`)!
+    const db = h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)!
+    expect(dev).not.toBeNull()
+    h.supervisor.stopKind(T1, 'commands')
+    await flush()
+    expect(h.terminals.stopped).toContain(dev)
+    expect(h.terminals.stopped).not.toContain(db)
+  })
+
+  it('Run all after Start Docker leaves out a command unticked since the Run began', async () => {
+    const base = dockerStore()
+    let untickDev = false
+    const setups = {
+      resolve: async (scope: RunScope): Promise<RunResolution> => {
+        const resolution = await base.resolve(scope)
+        if (!untickDev) return resolution
+        return { ...resolution, leftOut: resolution.steps.filter((step) => step.docker === undefined) }
+      },
+    }
+    const terminals = new FakeTerminals()
+    const supervisor = new RunSupervisor({ terminals, setups, ready: new FakeReady(), scripts: NO_SCRIPTS, docker: new FakeDockerPort(), now: () => 0 })
+    await supervisor.startDocker(T1)
+    await flush()
+    // Positive first: the Docker group is going and the command has not started.
+    expect(supervisor.terminalOf(T1, `${ROOT}::docker:db`)).not.toBeNull()
+    expect(terminals.commands()).not.toContain('npm run dev')
+    untickDev = true
+    await supervisor.start(T1)
+    await flush()
+    expect(terminals.created.filter((c) => c.command === 'npm run dev')).toHaveLength(0)
+    // Ticked again: Run all starts it.
+    untickDev = false
+    await supervisor.start(T1)
+    await flush()
+    expect(terminals.created.filter((c) => c.command === 'npm run dev')).toHaveLength(1)
+  })
+
+  // A hand-made command named like a Docker service: Docker does its job.
+  const WITH_DB: RunSetup = {
+    version: 1,
+    steps: [
+      { id: 'db', name: 'db', command: 'postgres -D /tmp/pg', start: 'now' },
+      { id: 'dev', name: 'Dev', command: 'npm run dev', start: 'now' },
+    ],
+  }
+
+  it('Run all with Docker: a command whose job a Docker service does stays put and says so; the rest start', async () => {
+    const h = dockerHarness(undefined, WITH_DB)
+    await h.supervisor.start(T1)
+    await flush()
+    // Positive first: the Docker service and the other command started.
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)).not.toBeNull()
+    expect(h.terminals.commands()).toContain('npm run dev')
+    // The covered command did not start, and its row says where its job runs.
+    expect(h.terminals.commands()).not.toContain('postgres -D /tmp/pg')
+    const local = stepOf(h.supervisor.state(T1), `${ROOT}::db`)
+    expect(local).toMatchObject({ status: 'idle', terminalId: null })
+    expect(local.inDocker).toMatch(/^db runs in Docker\./)
+  })
+
+  it('with the Docker service stopped, the command runs here; Start Docker then stops it first', async () => {
+    const h = dockerHarness(undefined, WITH_DB)
+    await h.supervisor.start(T1)
+    await flush()
+    await h.supervisor.stop(T1, `${ROOT}::docker:db`)
+    await h.supervisor.stop(T1, `${ROOT}::docker:web`)
+    await flush()
+    // Docker no longer does its job: the command can run on this computer.
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::db`).inDocker).toBeUndefined()
+    await h.supervisor.reload(T1, `${ROOT}::db`)
+    await flush()
+    const here = h.supervisor.terminalOf(T1, `${ROOT}::db`)
+    expect(here).not.toBeNull()
+    expect(h.terminals.commands()).toContain('postgres -D /tmp/pg')
+    // Start Docker means everything in Docker: the command stops.
+    await h.supervisor.startDocker(T1)
+    await flush()
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)).not.toBeNull()
+    expect(h.terminals.disposed).toContain(here)
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::db`)).toBeNull()
+    // The unrelated command was left alone.
+    const dev = h.supervisor.terminalOf(T1, `${ROOT}::dev`)!
+    expect(dev).not.toBeNull()
+    expect(h.terminals.disposed).not.toContain(dev)
+    expect(h.terminals.stopped).not.toContain(dev)
   })
 
   it('reloading a Docker step whose group was switched away goes through the switch, never attached to what exists', async () => {
@@ -1101,7 +1292,6 @@ describe('RunSupervisor — the Docker group', () => {
     expect(h.terminals.commands()).not.toContain('npm run dev')
     release()
     await flush()
-    h.ready.last('port:5432').settle('ready')
     await flush()
     expect(h.terminals.commands().filter((c) => c === 'npm run dev')).toHaveLength(1)
   })
@@ -1144,6 +1334,44 @@ describe('RunSupervisor — the Docker group', () => {
     expect(h.docker.calls).toEqual(['prepare:t1'])
   })
 
+  it('an image that did not build: only that service is blocked, the rest start and the database is still updated', async () => {
+    const h = dockerHarness()
+    const built = `${buildFailedSentence('web', 'others-start')} Docker said:\nerror: Failed to fetch (401 Unauthorized)`
+    h.docker.result = { ok: true, projects: new Map([[ROOT, { ok: true, newVolumes: true, leftOut: { web: built } }]]) }
+    await h.supervisor.startDocker(T1)
+    await flush()
+    const state = h.supervisor.state(T1)
+    // Positive first: db started in its own tab …
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:db`)).not.toBeNull()
+    // … web did not, and says why.
+    expect(stepOf(state, `${ROOT}::docker:web`)).toMatchObject({ status: 'blocked', detail: built })
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:web`)).toBeNull()
+    expect(state.dockerNotices).toEqual([{ projectRoot: ROOT, kind: 'switch-failed', detail: built }])
+    // The data steps wait only for what started.
+    h.ready.last('docker:db').settle('ready')
+    await flush()
+    expect(h.docker.calls).toEqual(['prepare:t1', 'data:true'])
+    expect(h.supervisor.state(T1).dockerNotices?.some((n) => n.kind === 'services-not-ready')).toBe(false)
+  })
+
+  it('says which service is building while the switch builds it, and stops saying it once the switch is done', async () => {
+    const h = dockerHarness()
+    let release: () => void = () => undefined
+    h.docker.hold = new Promise<void>((resolve) => (release = resolve))
+    h.docker.building = ['web']
+    await h.supervisor.startDocker(T1)
+    await flush()
+    const during = h.supervisor.state(T1)
+    expect(stepOf(during, `${ROOT}::docker:web`)).toMatchObject({ status: 'starting', building: true, detail: DOCKER_SENTENCE.building })
+    expect(stepOf(during, `${ROOT}::docker:db`).building).toBeUndefined()
+    release()
+    await flush()
+    // Positive first: the switch finished and web started …
+    expect(h.supervisor.terminalOf(T1, `${ROOT}::docker:web`)).not.toBeNull()
+    // … and nothing says it is still building.
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::docker:web`).building).toBeUndefined()
+  })
+
   it('a port clash between projects blocks the group with the sentence', async () => {
     const h = dockerHarness()
     h.docker.result = { ok: false, kind: 'port-clash', detail: 'shop and billing both use port 5432 on this computer.', offerOpenDocker: false }
@@ -1162,7 +1390,7 @@ describe('RunSupervisor — the Docker group', () => {
     await flush()
     // The services are started …
     expect(h.supervisor.state(T1).steps.filter((s) => s.docker !== undefined).every((s) => s.terminalId !== null)).toBe(true)
-    h.ready.last('port:5432').settle('ready')
+    h.ready.last('docker:db').settle('ready')
     await flush()
     // … the guard's decision was asked for …
     expect(h.docker.calls).toEqual(['prepare:t1', 'data:true'])
@@ -1186,7 +1414,7 @@ describe('RunSupervisor — the Docker group', () => {
     await h.supervisor.start(T1)
     await flush()
     expect(h.docker.calls).toEqual(['prepare:t1'])
-    h.ready.last('port:5432').settle('ready')
+    h.ready.last('docker:db').settle('ready')
     await flush()
     expect(h.terminals.commands().filter((c) => c.includes('sh -lc'))).toEqual(['docker compose exec -T web sh -lc migrate'])
     const migrate = h.terminals.created.find((c) => c.command?.endsWith('migrate'))!
@@ -1199,6 +1427,37 @@ describe('RunSupervisor — the Docker group', () => {
     expect(h.supervisor.state(T1).once?.map((o) => o.name)).toEqual(['Update database', 'Fill new database'])
   })
 
+  it('a Docker service is ready when its container says so, and the data commands wait only for the services they use', async () => {
+    const base = dockerHarness()
+    // Here the commands run elsewhere: web is neither a data service nor the app.
+    const store = dockerStore()
+    const setups = {
+      resolve: async (scope: RunScope) => {
+        const resolution = await store.resolve(scope)
+        for (const entry of dockerPlansOf(resolution).values()) entry.plan.appService = null
+        return resolution
+      },
+    }
+    const h = { ...base, supervisor: new RunSupervisor({ terminals: base.terminals, setups, ready: base.ready, scripts: NO_SCRIPTS, docker: base.docker, now: () => 0 }) }
+    h.docker.controlled = new Set(['db', 'web'])
+    h.docker.items = [{ kind: 'migration', name: 'Update database', run: { command: 'migrate', cwd: '/c' } }]
+    expect(groupFor('t1').plan.dataServices).toEqual(['db'])
+    await h.supervisor.start(T1)
+    await flush()
+    // Both started, both wait for their container — no port decides it.
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::docker:web`)).toMatchObject({ status: 'waiting', detail: DOCKER_SENTENCE.waitingReady })
+    expect(h.ready.waits.some((w) => w.what.startsWith('port:'))).toBe(false)
+    h.ready.last('docker:db').settle('ready')
+    await flush()
+    // db is ready, web still is not: the migration runs anyway.
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::docker:db`)).toMatchObject({ status: 'ready' })
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::docker:web`)).toMatchObject({ status: 'waiting' })
+    expect(h.terminals.commands()).toContain('migrate')
+    h.ready.last('docker:web').settle('timed-out')
+    await flush()
+    expect(stepOf(h.supervisor.state(T1), `${ROOT}::docker:web`)).toMatchObject({ status: 'timed-out', detail: DOCKER_SENTENCE.notReadyInTime })
+  })
+
   it('a failed migration stops the data steps after it, and says so', async () => {
     const h = dockerHarness()
     h.docker.items = [
@@ -1207,7 +1466,7 @@ describe('RunSupervisor — the Docker group', () => {
     ]
     await h.supervisor.start(T1)
     await flush()
-    h.ready.last('port:5432').settle('ready')
+    h.ready.last('docker:db').settle('ready')
     await flush()
     h.terminals.exit(h.terminals.created.find((c) => c.command === 'migrate')!.terminalId, 1)
     await flush()
@@ -1220,7 +1479,7 @@ describe('RunSupervisor — the Docker group', () => {
     h.docker.items = [{ kind: 'migration', name: 'Update database', run: { command: 'migrate', cwd: '/c' } }]
     await h.supervisor.start(T1)
     await flush()
-    h.ready.last('port:5432').settle('ready')
+    h.ready.last('docker:db').settle('ready')
     await flush()
     h.terminals.exit(h.terminals.created.find((c) => c.command === 'migrate')!.terminalId, 1)
     await flush()
@@ -1238,7 +1497,7 @@ describe('RunSupervisor — the Docker group', () => {
     h.docker.items = [{ kind: 'migration', name: 'Update database', run: { command: 'migrate', cwd: '/c' } }]
     await h.supervisor.start(T1)
     await flush()
-    h.ready.last('port:5432').settle('ready')
+    h.ready.last('docker:db').settle('ready')
     await flush()
     h.terminals.exit(h.terminals.created.find((c) => c.command === 'migrate')!.terminalId, 1)
     await flush()
@@ -1296,12 +1555,13 @@ describe('RunSupervisor — Start Docker with the real Docker port', () => {
     const entry: DockerGroupPlan = {
       group: {
         projectRoot: ROOT, projectName: 'shop', threadId: 't1', checkout, services: ['db'], dataServices: ['db'],
-        volumes: plan.volumes.map((v) => v.name), unreadable: [], folded: [], notes: [],
+        volumes: plan.volumes.map((v) => v.name), unreadable: [], codeChoices: [], folded: [], notes: [],
       },
       plan,
-      target: { projectName: 'shop', checkout, composeFile: `${checkout}/compose.yaml`, projectOverride: null, overridePath: '/data/o/t1.yml' },
+      target: { projectName: 'shop', checkout, composeFile: `${checkout}/compose.yaml`, projectOverride: null, overridePath: '/data/o/t1.yml', profiles: [] },
     }
     const calls: string[] = []
+    const READY_DB = `ps --all --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=t1 --filter label=com.docker.compose.service=db --format {{.State}}\t{{.Status}}`
     const table: Record<string, Partial<DockerRunResult>> = {
       'version --format {{.Server.Version}}': { stdout: '27.0.1\n' },
       'compose version --short': { stdout: '2.29.0\n' },
@@ -1313,7 +1573,10 @@ describe('RunSupervisor — Start Docker with the real Docker port', () => {
       [`volume ls --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=t1 --format {{.Name}}\t{{.Label "dev.planflow.volume"}}\t{{.Label "${LABEL_THREAD}"}}`]: { stdout: '' },
       [composeCreateArgs(entry.target, ['db']).join(' ')]: {},
       [`ps --all --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=t1 --format {{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}`]: { stdout: 'c1\tdb\trunning\n' },
+      // Running, its health check not passed yet.
+      [READY_DB]: { stdout: 'running\tUp 2 seconds (health: starting)\n' },
     }
+    const healthWaits: Array<() => void> = []
     const liveKey = `ps --filter label=${LABEL_PROJECT}=shop --format {{.Label "${LABEL_THREAD}"}}`
     const runner: DockerRunner = {
       run: async (args) => {
@@ -1335,7 +1598,8 @@ describe('RunSupervisor — Start Docker with the real Docker port', () => {
       processEnv: {},
       opener: async () => '',
       slugOf: () => 'shop',
-      wait: async () => undefined,
+      // Each later look waits for the test to say time passed.
+      wait: () => new Promise<void>((resolve) => healthWaits.push(resolve)),
     })
     const setups = {
       resolve: async (scope: RunScope): Promise<RunResolution> => {
@@ -1363,7 +1627,9 @@ describe('RunSupervisor — Start Docker with the real Docker port', () => {
     expect(terminals.commands().some((c) => c.includes('up --no-recreate db'))).toBe(true)
     // The migration waits for the service to be ready …
     expect(terminals.commands()).not.toContain('alembic upgrade head')
-    ready.last('port:5432').settle('ready')
+    expect(supervisor.state(T1).steps.find((s) => s.key === `${ROOT}::docker:db`)).toMatchObject({ status: 'waiting' })
+    table[READY_DB] = { stdout: 'running\tUp 9 seconds (healthy)\n' }
+    for (const resolve of healthWaits.splice(0)) resolve()
     await flush()
     expect(terminals.commands()).toContain('alembic upgrade head')
     // … and the local step was never started.
@@ -1384,10 +1650,10 @@ describe('RunSupervisor — guarded migrations with the real Docker port', () =>
     return {
       group: {
         projectRoot: ROOT, projectName: 'shop', threadId, checkout, services: ['db'], dataServices: ['db'],
-        volumes: plan.volumes.map((v) => v.name), unreadable: [], folded: [], notes: [],
+        volumes: plan.volumes.map((v) => v.name), unreadable: [], codeChoices: [], folded: [], notes: [],
       },
       plan,
-      target: { projectName: 'shop', checkout, composeFile: `${checkout}/compose.yaml`, projectOverride: null, overridePath: `/data/o/${threadId}.yml` },
+      target: { projectName: 'shop', checkout, composeFile: `${checkout}/compose.yaml`, projectOverride: null, overridePath: `/data/o/${threadId}.yml`, profiles: [] },
     }
   }
 
@@ -1401,6 +1667,7 @@ describe('RunSupervisor — guarded migrations with the real Docker port', () =>
       [`volume ls --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=t1 --format {{.Name}}\t{{.Label "dev.planflow.volume"}}\t{{.Label "${LABEL_THREAD}"}}`]: { stdout: '' },
       [composeCreateArgs(entry.target, ['db']).join(' ')]: {},
       [`ps --all --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=t1 --format {{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}`]: { stdout: 'c1\tdb\trunning\n' },
+      [`ps --all --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=t1 --filter label=com.docker.compose.service=db --format {{.State}}\t{{.Status}}`]: { stdout: 'running\tUp 2 seconds (healthy)\n' },
     }
     const runner: DockerRunner = {
       run: async (args) => {
@@ -1442,7 +1709,6 @@ describe('RunSupervisor — guarded migrations with the real Docker port', () =>
     const h = harness('DATABASE_URL=postgres://u:p@db.prod.example.com:5432/app\n')
     await h.supervisor.start(T1)
     await flush()
-    h.ready.last('port:5432').settle('ready')
     await flush()
     const state = h.supervisor.state(T1)
     // Positive first: the switch created the containers and the service runs in its tab.
@@ -1464,7 +1730,6 @@ describe('RunSupervisor — guarded migrations with the real Docker port', () =>
     const h = harness('DATABASE_URL=postgres://u:p@localhost:5432/app\n')
     await h.supervisor.start(T1)
     await flush()
-    h.ready.last('port:5432').settle('ready')
     await flush()
     expect(h.supervisor.state(T1).dockerNotices).toBeUndefined()
     expect(h.terminals.commands()).toContain('alembic upgrade head')

@@ -37,6 +37,7 @@ import {
   BOARD_TOOL_NAMES,
   FLOW_MCP_SERVER_NAME,
   LAUNCHPAD_SET_SCRIPT_TOOL_NAME,
+  DOCKER_DEV_SETUP_TOOL_NAME,
   RUN_OUTPUT_TOOL_NAME,
   RUN_RELOAD_TOOL_NAME,
   SUBTASK_TOOL_NAME,
@@ -233,7 +234,27 @@ export interface LaunchpadToolDeps {
   threadId: string | null
   /** Hand the script to the renderer for this conversation. */
   deliver(proposal: { threadId: string; action: string; script: string }): void
+  /** Hand a drafted Docker dev setup to the project's settings page. Absent: no such tool. */
+  deliverDevSetup?(proposal: { threadId: string; project: string; text: string }): void
 }
+
+/** The largest dev setup the tool accepts — the same limit the settings page keeps. */
+export const DEV_SETUP_DRAFT_MAX_BYTES = 64 * 1024
+
+export const DOCKER_DEV_SETUP_DESCRIPTION =
+  "Put a drafted Docker dev setup into a project's settings page in Flow. " +
+  'A dev setup is a Compose file of CHANGES that Flow layers on the project\'s Compose file in every conversation, ' +
+  "so services run the conversation's own code and reload it instead of building it into an image. " +
+  "Write only the changes: for each service that should run the conversation's code, a bind mount of its source " +
+  'written as ${FLOW_CHECKOUT}/<path in the project>:<path in the container> (FLOW_CHECKOUT stands for the conversation\'s copy of the project), ' +
+  'and a command that reloads on change (a dev server instead of a production build). ' +
+  'Keep dependency folders such as node_modules in an unnamed volume (- /app/node_modules). ' +
+  "Use the project's own dev script rather than the bare framework command, set development mode where the base file sets production, " +
+  'and write a dollar sign in a command as $$. ' +
+  "Carry over what the project's own opt-in overlays for local or worktree runs change (dev Dockerfiles, credential mounts, " +
+  'environment values the base file empties), without their container names, ports or memory limits. ' +
+  'Never declare a top-level volumes key. Start every host path and build context with ${FLOW_CHECKOUT}. ' +
+  'It never saves and never runs: the person checks the draft and saves it.'
 
 /** The largest script the tool accepts. */
 export const LAUNCHPAD_SCRIPT_MAX_BYTES = 64 * 1024
@@ -245,6 +266,7 @@ export const LAUNCHPAD_SET_SCRIPT_DESCRIPTION =
 
 export interface LaunchpadToolHandlers {
   setScript(args: { action: string; script: string }): Promise<ToolResult>
+  setDevSetup(args: { project: string; setup: string }): Promise<ToolResult>
 }
 
 export function launchpadToolHandlers(deps: LaunchpadToolDeps): LaunchpadToolHandlers {
@@ -265,6 +287,26 @@ export function launchpadToolHandlers(deps: LaunchpadToolDeps): LaunchpadToolHan
         return text(`The script is in the Launchpad editor for ${action}. The person reviews and saves it.`)
       } catch (error) {
         return text(`Could not deliver the script: ${error instanceof Error ? error.message : String(error)}`, true)
+      }
+    },
+    setDevSetup: async (args) => {
+      try {
+        const project = typeof args.project === 'string' ? args.project.trim() : ''
+        const setup = typeof args.setup === 'string' ? args.setup : ''
+        if (deps.deliverDevSetup === undefined) return text('Docker dev setups cannot be delivered in this session.', true)
+        if (project === '') return text('Name the project the dev setup is for.', true)
+        if (setup.trim() === '') return text('The dev setup is empty. Send the whole file.', true)
+        if (Buffer.byteLength(setup) > DEV_SETUP_DRAFT_MAX_BYTES) {
+          return text(`The dev setup is too long. The limit is ${DEV_SETUP_DRAFT_MAX_BYTES / 1024} KB.`, true)
+        }
+        if (/^volumes[ \t]*:/m.test(setup)) {
+          return text('Remove the top-level volumes key: a volume declared here would be shared by every conversation. Use an unnamed volume instead.', true)
+        }
+        if (deps.threadId === null) return text('This session has no conversation, so the draft cannot reach Flow.', true)
+        deps.deliverDevSetup({ threadId: deps.threadId, project, text: setup })
+        return text(`The draft is in the Docker dev setup of ${project} in its Flow settings. The person checks and saves it.`)
+      } catch (error) {
+        return text(`Could not deliver the dev setup: ${error instanceof Error ? error.message : String(error)}`, true)
       }
     },
   }
@@ -469,6 +511,19 @@ export async function createFlowBoardTools(
             },
             (args) => launchpadToolHandlers(launchpad).setScript(args),
           ),
+          ...(launchpad.deliverDevSetup === undefined
+            ? []
+            : [
+                tool(
+                  DOCKER_DEV_SETUP_TOOL_NAME,
+                  DOCKER_DEV_SETUP_DESCRIPTION,
+                  {
+                    project: z.string().min(1).describe('The project the dev setup is for, as Flow names it.'),
+                    setup: z.string().min(1).describe('The whole dev setup: a Compose file of changes only.'),
+                  },
+                  (args) => launchpadToolHandlers(launchpad).setDevSetup(args),
+                ),
+              ]),
         ]
   if (board === null) {
     return createSdkMcpServer({

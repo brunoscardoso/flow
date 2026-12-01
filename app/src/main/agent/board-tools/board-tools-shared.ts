@@ -48,6 +48,12 @@ export const RUN_RELOAD_TOOL_NAME = 'run_reload'
  */
 export const LAUNCHPAD_SET_SCRIPT_TOOL_NAME = 'launchpad_set_script'
 
+/**
+ * The Docker dev setup tool: puts a drafted dev setup into a project's settings
+ * page. It never saves and never runs Docker, so it never asks.
+ */
+export const DOCKER_DEV_SETUP_TOOL_NAME = 'docker_dev_setup_draft'
+
 /** The full, namespaced name the SDK reports for one of this server's tools. */
 export function flowToolName(base: string): string {
   return `mcp__${FLOW_MCP_SERVER_NAME}__${base}`

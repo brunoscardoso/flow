@@ -52,11 +52,12 @@ function groupPlan(): DockerGroupPlan {
       dataServices: [...plan.dataServices],
       volumes: plan.volumes.map((v) => v.name),
       unreadable: [],
+      codeChoices: [],
       folded: [],
       notes: [],
     },
     plan,
-    target: { projectName: 'shop', checkout: CHECKOUT, composeFile: `${CHECKOUT}/compose.yaml`, projectOverride: null, overridePath: '/o.yml' },
+    target: { projectName: 'shop', checkout: CHECKOUT, composeFile: `${CHECKOUT}/compose.yaml`, projectOverride: null, overridePath: '/o.yml', profiles: [] },
   }
 }
 

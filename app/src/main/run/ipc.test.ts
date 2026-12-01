@@ -21,6 +21,7 @@ import { RunSetupError } from './run-setup-store'
 
 const ROOT = '/projects/shop'
 const CHECKOUT = '/projects/.shop-threads/blue'
+const STOREFRONT = '/projects/storefront'
 
 function harness(options: { trusted?: boolean; saveError?: Error } = {}) {
   const calls: unknown[] = []
@@ -53,8 +54,8 @@ function harness(options: { trusted?: boolean; saveError?: Error } = {}) {
         calls.push({ start: scope })
         return empty(scope)
       },
-      startDocker: async (scope) => {
-        calls.push({ startDocker: scope })
+      startDocker: async (scope, options) => {
+        calls.push(options?.rebuild === true ? { startDocker: scope, rebuild: true } : { startDocker: scope })
         return empty(scope)
       },
       reload: async (scope, stepKey, force) => {
@@ -63,6 +64,14 @@ function harness(options: { trusted?: boolean; saveError?: Error } = {}) {
       },
       stop: async (scope, stepKey) => {
         calls.push(stepKey === undefined ? { stop: scope } : { stop: [scope, stepKey] })
+        return empty(scope)
+      },
+      reloadKind: async (scope, kind) => {
+        calls.push({ reloadKind: [scope, kind] })
+        return empty(scope)
+      },
+      stopKind: (scope, kind) => {
+        calls.push({ stopKind: [scope, kind] })
         return empty(scope)
       },
       apply: async (scope) => {
@@ -90,7 +99,7 @@ function harness(options: { trusted?: boolean; saveError?: Error } = {}) {
       },
     },
     suggest: async () => [],
-    resolveRoot: (path) => (path === ROOT || path === CHECKOUT ? ROOT : null),
+    resolveRoot: (path) => (path === ROOT || path === CHECKOUT ? ROOT : path === STOREFRONT ? STOREFRONT : null),
     isTrustedSender: () => options.trusted ?? true,
     broadcastUpdated: (state) => broadcasts.push(state),
     threadDocker: {
@@ -114,6 +123,9 @@ function harness(options: { trusted?: boolean; saveError?: Error } = {}) {
         calls.push('liveThreads')
         return ['t1']
       },
+      chooseCode: async (threadId, projectRoot, sourceRoot, choice) => {
+        calls.push({ chooseCode: [threadId, projectRoot, sourceRoot, choice] })
+      },
     },
     keptData: {
       read: async () => {
@@ -135,9 +147,28 @@ function harness(options: { trusted?: boolean; saveError?: Error } = {}) {
         return request.confirmed === true ? { ok: true } : { ok: false, detail: 'needs confirmation' }
       },
     },
+    picks: {
+      write: async (stepKey, on) => {
+        calls.push({ pickStep: [stepKey, on] })
+      },
+    },
     openDocker: async () => {
       calls.push('openDocker')
       return { ok: true, detail: '' }
+    },
+    devSetup: {
+      read: async (rootPath) => {
+        calls.push({ devSetup: rootPath })
+        return { available: true, text: '' }
+      },
+      save: async (rootPath, text) => {
+        calls.push({ saveDevSetup: [rootPath, text] })
+        return { ok: true }
+      },
+      check: async (rootPath, text) => {
+        calls.push({ checkDevSetup: [rootPath, text] })
+        return { ok: true, sentence: 'It changes web.', changed: ['web'], mounted: [] }
+      },
     },
   }
   const dispose = registerRunChannels(deps)
@@ -251,6 +282,17 @@ describe('registerRunChannels', () => {
     ])
   })
 
+  it('run:reload and run:stop narrow to one kind of step only when asked, never with a step named', async () => {
+    const h = harness()
+    const scope = { rootPath: ROOT, threadId: 't1' }
+    await h.call('run:reload', { scope, kind: 'docker' })
+    await h.call('run:stop', { scope, kind: 'commands' })
+    expect(h.calls).toEqual([{ reloadKind: [scope, 'docker'] }, { stopKind: [scope, 'commands'] }])
+    await expect(h.call('run:reload', { scope, kind: 'all' })).rejects.toThrow('kind must be commands or docker')
+    await expect(h.call('run:stop', { scope, kind: 'docker', stepKey: `${ROOT}::web` })).rejects.toThrow('kind and stepKey')
+    expect(h.calls).toHaveLength(2)
+  })
+
   it('run:stop stops one step when a step is named, and every step when none is', async () => {
     const h = harness()
     await h.call('run:stop', { scope: { rootPath: ROOT, threadId: null }, stepKey: `${ROOT}::web` })
@@ -281,7 +323,14 @@ describe('the conversation’s own data channels', () => {
     await h.call('run:startDocker', { scope: { rootPath: CHECKOUT, threadId: 't1' } })
     expect(h.calls).toEqual([{ startDocker: { rootPath: ROOT, threadId: 't1' } }])
     await expect(h.call('run:startDocker', { scope: { rootPath: '/etc', threadId: 't1' } })).rejects.toThrow('unknown scope.rootPath')
-    expect(h.calls).toHaveLength(1)
+    // Rebuild only when the request says exactly true.
+    await h.call('run:startDocker', { scope: { rootPath: ROOT, threadId: 't1' }, rebuild: true })
+    await h.call('run:startDocker', { scope: { rootPath: ROOT, threadId: 't1' }, rebuild: 'yes' })
+    expect(h.calls.slice(1)).toEqual([
+      { startDocker: { rootPath: ROOT, threadId: 't1' }, rebuild: true },
+      { startDocker: { rootPath: ROOT, threadId: 't1' } },
+    ])
+    expect(h.calls).toHaveLength(3)
   })
 
   it('run:dockerElsewhere reads for a conversation scope only', async () => {
@@ -321,6 +370,31 @@ describe('the conversation’s own data channels', () => {
     await expect(h.call('run:emptyThreadData', {})).rejects.toThrow('threadId must be a non-empty string')
   })
 
+  it('run:dockerCodeChoice keeps one answer for a conversation, between two projects the renderer may address', async () => {
+    const h = harness()
+    const scope = { rootPath: CHECKOUT, threadId: 't1' }
+    await expect(h.call('run:dockerCodeChoice', { scope, projectRoot: CHECKOUT, sourceRoot: STOREFRONT, choice: 'use' })).resolves.toEqual({ ok: true })
+    expect(h.calls).toEqual([{ chooseCode: ['t1', ROOT, STOREFRONT, 'use'] }])
+    // Refused, and nothing kept: no conversation, an unknown project, an answer that is neither.
+    await expect(h.call('run:dockerCodeChoice', { scope: { rootPath: ROOT, threadId: null }, projectRoot: ROOT, sourceRoot: STOREFRONT, choice: 'use' })).rejects.toThrow('a conversation scope is required')
+    await expect(h.call('run:dockerCodeChoice', { scope, projectRoot: ROOT, sourceRoot: '/etc', choice: 'use' })).rejects.toThrow('sourceRoot')
+    await expect(h.call('run:dockerCodeChoice', { scope, projectRoot: ROOT, sourceRoot: STOREFRONT, choice: 'yes' })).rejects.toThrow('choice must be use or skip')
+    expect(h.calls).toHaveLength(1)
+  })
+
+  it('run:pickStep keeps a tick for a step of a project the window may address, and nothing else', async () => {
+    const h = harness()
+    const scope = { rootPath: ROOT, threadId: 't1' }
+    await expect(h.call('run:pickStep', { scope, stepKey: `${ROOT}::docker:web`, on: false })).resolves.toEqual({ ok: true })
+    await expect(h.call('run:pickStep', { scope, stepKey: `${ROOT}::dev`, on: true })).resolves.toEqual({ ok: true })
+    expect(h.calls).toEqual([{ pickStep: [`${ROOT}::docker:web`, false] }, { pickStep: [`${ROOT}::dev`, true] }])
+    // Refused, and nothing kept: a project the window may not address, no project at all, an answer that is not a boolean.
+    await expect(h.call('run:pickStep', { scope, stepKey: '/etc::docker:web', on: false })).rejects.toThrow('stepKey')
+    await expect(h.call('run:pickStep', { scope, stepKey: 'web', on: false })).rejects.toThrow('stepKey')
+    await expect(h.call('run:pickStep', { scope, stepKey: `${ROOT}::dev`, on: 'no' })).rejects.toThrow('on must be a boolean')
+    expect(h.calls).toHaveLength(2)
+  })
+
   it('the kept data channels read, and delete relays confirmed only when exactly true, in a project the renderer may address', async () => {
     const h = harness()
     await expect(h.call('run:keptData', {})).resolves.toEqual({ dockerAvailable: true, items: [] })
@@ -336,5 +410,28 @@ describe('the conversation’s own data channels', () => {
     const h = harness()
     await expect(h.call('run:openDocker', {})).resolves.toEqual({ ok: true, detail: '' })
     expect(h.calls).toEqual(['openDocker'])
+  })
+})
+
+describe('a project\'s Docker dev setup channels', () => {
+  it('answer for a registered project, a checkout as its project, and refuse anything else', async () => {
+    const h = harness()
+    await h.call('run:devSetup', { rootPath: CHECKOUT })
+    await h.call('run:saveDevSetup', { rootPath: ROOT, text: 'services: {}\n' })
+    await expect(h.call('run:checkDevSetup', { rootPath: ROOT, text: 'services: {}\n' })).resolves.toEqual({
+      ok: true,
+      sentence: 'It changes web.',
+      changed: ['web'],
+      mounted: [],
+    })
+    expect(h.calls).toEqual([
+      { devSetup: ROOT },
+      { saveDevSetup: [ROOT, 'services: {}\n'] },
+      { checkDevSetup: [ROOT, 'services: {}\n'] },
+    ])
+    await expect(h.call('run:devSetup', { rootPath: '/etc' })).rejects.toThrow('unknown rootPath')
+    await expect(h.call('run:saveDevSetup', { rootPath: ROOT, text: 42 })).rejects.toThrow('text must be a string')
+    await expect(h.call('run:saveDevSetup', { rootPath: ROOT, text: 'x'.repeat(300 * 1024) })).rejects.toThrow('text must be a string')
+    expect(h.calls).toHaveLength(3)
   })
 })

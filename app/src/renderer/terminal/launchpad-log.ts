@@ -82,6 +82,15 @@ export class LaunchpadLog {
     this.#partial.delete(source)
   }
 
+  /** A person cleared these steps' output: their kept lines and unfinished lines go. Seqs keep counting. */
+  clear(sources: Iterable<string>): void {
+    const gone = new Set(sources)
+    if (gone.size === 0) return
+    for (const source of gone) this.#partial.delete(source)
+    this.#lines = this.#lines.slice(this.#start).filter((line) => !gone.has(line.source))
+    this.#start = 0
+  }
+
   #append(source: string, text: string): void {
     const line: LogLine = { seq: this.#nextSeq, source, text }
     this.#nextSeq += 1
@@ -120,8 +129,15 @@ export class LaunchpadLog {
 
   /** Kept lines with `seq >= from`, oldest first. */
   since(from: number): LogLine[] {
-    const offset = Math.max(0, from - this.firstSeq)
-    return this.#lines.slice(this.#start + offset)
+    // Seqs rise but can skip (a cleared step's lines are gone), so search for the first one kept.
+    let low = this.#start
+    let high = this.#lines.length
+    while (low < high) {
+      const mid = (low + high) >> 1
+      if (this.#lines[mid].seq < from) low = mid + 1
+      else high = mid
+    }
+    return this.#lines.slice(low)
   }
 }
 

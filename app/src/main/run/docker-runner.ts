@@ -23,6 +23,8 @@ export interface DockerRunOptions {
   timeoutMs?: number
   /** Added to the app's environment for this call. */
   env?: Record<string, string>
+  /** Each piece of output as it arrives, from either stream — for live progress. */
+  onOutput?: (text: string) => void
 }
 
 export interface DockerRunResult {
@@ -143,11 +145,20 @@ export function createDockerRunner(options: DockerRunnerOptions = {}): DockerRun
           killTimer = setTimer(() => child.kill('SIGKILL'), KILL_GRACE_MS)
         }, opts.timeoutMs ?? DOCKER_DEFAULT_TIMEOUT_MS)
 
+        const heard = (text: string): void => {
+          try {
+            opts.onOutput?.(text)
+          } catch {
+            // a listener's failure never stops the call
+          }
+        }
         child.stdout?.on('data', (chunk) => {
           stdout = capped(stdout, String(chunk))
+          heard(String(chunk))
         })
         child.stderr?.on('data', (chunk) => {
           stderr = capped(stderr, String(chunk))
+          heard(String(chunk))
         })
         child.on('error', (error) => {
           finish({ ok: false, code: null, stdout, stderr: stderr || error.message, timedOut, notFound: error.code === 'ENOENT' })

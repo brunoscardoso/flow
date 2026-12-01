@@ -97,7 +97,7 @@ export interface ComposePanelFace {
   sharedNote: string | null
   /** Sentences about services run without data of their own. */
   notes: string[]
-  /** The same services, folded: "6 more services run as written…", opened to their reasons. Null when none. */
+  /** The services that don't start, folded: "6 more services don't start…", opened to their reasons. Null when none. */
   leftAlone: { summary: string; groups: LeftAloneGroup[] } | null
   /** Set when Docker could not be asked. */
   problem: string | null
@@ -169,11 +169,9 @@ function serviceName(service: RunThreadDataService, many: boolean): string {
   return many ? `${service.service} · ${service.projectName}` : service.service
 }
 
-/** "1 more service runs as written…", "6 more services run as written…". */
+/** "1 more service doesn't start…", "6 more services don't start…". */
 export function leftAloneSummary(count: number): string {
-  return count === 1
-    ? '1 more service runs as written, without data of its own'
-    : `${count} more services run as written, without data of their own`
+  return count === 1 ? "1 more service doesn't start in Docker for this thread" : `${count} more services don't start in Docker for this thread`
 }
 
 /** Group the services Flow leaves alone by their reason, in first-seen order. */

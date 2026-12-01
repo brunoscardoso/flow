@@ -57,12 +57,13 @@ import {
   type RunResolution,
   type RunScope,
   type RunScopeSummary,
+  type RunStepKind,
   type RunStepState,
   type RunStepStatus,
 } from '../../shared/run-setup'
 import type { ReadyWait } from './ready-check'
 import type { RunScriptFiles } from './run-script-files'
-import { DOCKER_SENTENCE, EARLY_EXIT_MS, dockerPlansOf, type DockerGroupPlan, type RunDockerPort } from './thread-docker'
+import { buildFailedSentence, buildProgressSentence, DOCKER_SENTENCE, EARLY_EXIT_MS, dockerKeyOf, dockerPlansOf, inDockerSentence, type DockerGroupPlan, type RunDockerPort } from './thread-docker'
 
 export interface RunTerminalPort {
   createUserTerminal(request: {
@@ -163,6 +164,8 @@ interface StepRun {
   launchedAt: number | null
   /** A Docker step that stopped right after a switch: a reset is the way out. */
   offerReset: boolean
+  /** A Docker step whose image is being built by the switch. */
+  building: boolean
 }
 
 /** One run of a one-time action; it exists while its tab does. */
@@ -215,6 +218,7 @@ function newStepRun(step: ResolvedRunStep): StepRun {
     refused: null,
     launchedAt: null,
     offerReset: false,
+    building: false,
   }
 }
 
@@ -333,11 +337,17 @@ export class RunSupervisor {
       // the local steps that are not, and leaves the containers alone — the
       // Run menu promises that Run all starts "the rest".
       const going = existing.steps.filter((step) => this.#isGoing(step))
-      const rest = existing.steps.filter((step) => step.step.docker === undefined && !this.#isGoing(step))
-      if (rest.length > 0 && going.every((step) => step.step.docker !== undefined)) {
-        await Promise.all(rest.map((step) => this.#retire(existing, step)))
+      const idleLocal = existing.steps.filter((step) => step.step.docker === undefined && !this.#isGoing(step))
+      if (idleLocal.length > 0 && going.every((step) => step.step.docker !== undefined)) {
+        // A command unticked in the Run menu since this Run began is left out.
+        const unticked = new Set(((await this.#deps.setups.resolve(scope)).leftOut ?? []).map((step) => step.key))
         if (this.#disposed || this.#runs.get(existing.key) !== existing) return this.state(scope)
-        this.#launch(existing, rest, { force: false, waitSettledOnly: false })
+        const rest = idleLocal.filter((step) => !unticked.has(step.step.key))
+        if (rest.length > 0) {
+          await Promise.all(rest.map((step) => this.#retire(existing, step)))
+          if (this.#disposed || this.#runs.get(existing.key) !== existing) return this.state(scope)
+          this.#launch(existing, rest, { force: false, waitSettledOnly: false })
+        }
       }
       return this.#snapshot(existing)
     }
@@ -372,7 +382,8 @@ export class RunSupervisor {
    * for a scope without a conversation or without a Docker group, or while
    * this conversation's Docker services are already going.
    */
-  async startDocker(scope: RunScope): Promise<RunGroupState> {
+  /** `rebuild`: stop what runs, then build every image again with a fresh base image. */
+  async startDocker(scope: RunScope, options: { rebuild?: boolean } = {}): Promise<RunGroupState> {
     const threadId = scope.threadId
     if (threadId === null) return this.state(scope)
     // A second press while the first is still resolving starts nothing.
@@ -380,13 +391,13 @@ export class RunSupervisor {
     if (this.#startingDocker.has(key)) return this.state(scope)
     this.#startingDocker.add(key)
     try {
-      return await this.#startDockerNow(scope, threadId)
+      return await this.#startDockerNow(scope, threadId, options.rebuild === true)
     } finally {
       this.#startingDocker.delete(key)
     }
   }
 
-  async #startDockerNow(scope: RunScope, threadId: string): Promise<RunGroupState> {
+  async #startDockerNow(scope: RunScope, threadId: string, rebuild = false): Promise<RunGroupState> {
     // Re-resolved, so the Compose file is read as it is now (FR-4).
     const resolution = await this.#deps.setups.resolve(scope)
     if (this.#disposed) return this.state(scope)
@@ -394,18 +405,36 @@ export class RunSupervisor {
     if (plans.size === 0) return this.state(scope)
     const run = this.#ensureRun(scope, resolution)
     const previous = run.steps.filter((step) => step.step.docker !== undefined)
-    if (previous.some((step) => this.#isGoing(step))) return this.#snapshot(run)
+    // A press while the services run starts nothing — except Rebuild, which
+    // stops them on the way (#retire below).
+    if (!rebuild && previous.some((step) => this.#isGoing(step))) return this.#snapshot(run)
     await Promise.all(previous.map((step) => this.#retire(run, step, { removeTab: true })))
     if (this.#disposed || this.#runs.get(run.key) !== run) return this.state(scope)
     const fresh = resolution.steps.filter((step) => step.docker !== undefined).map(newStepRun)
-    // The group's services come first, as in a resolution; local steps keep their state.
-    run.steps = [...fresh, ...run.steps.filter((step) => step.step.docker === undefined)]
+    // The group's services come first, as in a resolution; local steps keep
+    // their state — and take the resolution's word on which Docker service
+    // does their job.
+    const covers = new Map(resolution.steps.map((step) => [step.key, step.coveredBy]))
+    const local = run.steps.filter((step) => step.step.docker === undefined)
+    for (const step of local) {
+      const cover = covers.get(step.step.key)
+      const { coveredBy: _old, ...rest } = step.step
+      step.step = cover === undefined ? rest : { ...rest, coveredBy: cover }
+    }
+    // Start Docker means everything in Docker: a step on this computer that
+    // does a started service's job stops first, so the two never fight over
+    // a port or a queue.
+    const started = new Set(fresh.map((step) => step.step.key))
+    const replaced = local.filter((step) => step.step.coveredBy !== undefined && started.has(dockerKeyOf(step.step.coveredBy)) && this.#isGoing(step))
+    await Promise.all(replaced.map((step) => this.#retire(run, step)))
+    if (this.#disposed || this.#runs.get(run.key) !== run) return this.state(scope)
+    run.steps = [...fresh, ...local]
     run.dockerPlans = plans
     run.dockerEpoch += 1
     run.dockerNotices = []
     run.offerOpenDocker = false
     for (const step of fresh) this.#set(run, step, { status: 'starting', detail: DOCKER_SENTENCE.preparing })
-    void this.#switchThenLaunch(run, threadId, fresh).catch((error: unknown) => {
+    void this.#switchThenLaunch(run, threadId, fresh, rebuild).catch((error: unknown) => {
       console.warn('[Run] a Docker switch failed', error)
     })
     return this.#snapshot(run)
@@ -438,6 +467,40 @@ export class RunSupervisor {
     const forced = force === true || step.status === 'blocked'
     await this.#retire(run, step)
     this.#launch(run, [step], { force: forced, waitSettledOnly: true })
+    return this.#snapshot(run)
+  }
+
+  /**
+   * Restart (or start, when they are stopped) only the commands, or only the
+   * Docker services — what the output's filter shows. Docker goes through the
+   * switch, as Start Docker does; the commands are read again, so a command
+   * unticked in the Run menu stays out.
+   */
+  async reloadKind(scope: RunScope, kind: RunStepKind): Promise<RunGroupState> {
+    if (kind === 'docker') {
+      const run = this.#runs.get(runScopeKey(scope))
+      if (run !== undefined) await Promise.all(run.steps.filter((step) => step.step.docker !== undefined).map((step) => this.#retire(run, step)))
+      if (this.#disposed) return this.state(scope)
+      return this.startDocker(scope)
+    }
+    const resolution = await this.#deps.setups.resolve(scope)
+    if (this.#disposed) return this.state(scope)
+    const run = this.#ensureRun(scope, resolution)
+    const wanted = new Set(resolution.steps.filter((step) => step.docker === undefined).map((step) => step.key))
+    const local = run.steps.filter((step) => step.step.docker === undefined && wanted.has(step.step.key))
+    await Promise.all(local.map((step) => this.#retire(run, step)))
+    if (this.#disposed || this.#runs.get(run.key) !== run) return this.state(scope)
+    this.#launch(run, local, { force: false, waitSettledOnly: false })
+    return this.#snapshot(run)
+  }
+
+  /** Stop only the commands, or only the Docker services; the others keep running. */
+  stopKind(scope: RunScope, kind: RunStepKind): RunGroupState {
+    const run = this.#runs.get(runScopeKey(scope))
+    if (run === undefined) return this.state(scope)
+    for (const step of run.steps) {
+      if ((step.step.docker !== undefined) === (kind === 'docker')) this.#stopStep(run, step)
+    }
     return this.#snapshot(run)
   }
 
@@ -633,17 +696,50 @@ export class RunSupervisor {
    * order (every step for Run, the group's alone for Start Docker), then run
    * the group's data commands once its services are ready.
    */
-  async #switchThenLaunch(run: ScopeRun, threadId: string, launch: StepRun[]): Promise<void> {
+  async #switchThenLaunch(run: ScopeRun, threadId: string, launch: StepRun[], rebuild = false): Promise<void> {
     const generation = run.generation
     const epoch = run.dockerEpoch
     const stale = (): boolean =>
       this.#disposed || run.generation !== generation || run.dockerEpoch !== epoch || this.#runs.get(run.key) !== run
     const groups = [...run.dockerPlans.values()]
+    const startedEarly = new Set<StepRun>()
     const prepared = await this.#deps.docker.prepare({
       threadId,
       groups,
+      ...(rebuild ? { rebuild: true } : {}),
       beforeStop: (other) => this.#stopDockerStepsOf(other, run),
+      onBuild: (projectRoot, service, building) => {
+        if (stale()) return
+        const step = run.steps.find((candidate) => candidate.step.docker?.projectRoot === projectRoot && candidate.step.docker.service === service)
+        if (step === undefined || step.status !== 'starting') return
+        step.building = building
+        this.#set(run, step, { detail: building ? DOCKER_SENTENCE.building : DOCKER_SENTENCE.preparing })
+      },
+      onBuildProgress: (projectRoot, service, progress) => {
+        if (stale()) return
+        const step = run.steps.find((candidate) => candidate.step.docker?.projectRoot === projectRoot && candidate.step.docker.service === service)
+        if (step === undefined || step.status !== 'starting' || !step.building) return
+        this.#set(run, step, { detail: buildProgressSentence(progress) })
+      },
+      // What needs no image built starts now; the rest says what it waits for.
+      onEarlyStart: (projectRoot, services) => {
+        if (stale()) return
+        const early: StepRun[] = []
+        for (const step of launch) {
+          const ref = step.step.docker
+          if (ref?.projectRoot !== projectRoot || step.status !== 'starting') continue
+          if (services.includes(ref.service)) {
+            early.push(step)
+            startedEarly.add(step)
+            this.#set(run, step, { status: 'idle', detail: null })
+          } else if (!step.building) {
+            this.#set(run, step, { detail: DOCKER_SENTENCE.waitsForImages })
+          }
+        }
+        if (early.length > 0) this.#launch(run, early, { force: false, waitSettledOnly: false })
+      },
     })
+    for (const step of run.steps) step.building = false
     if (stale()) return
     const ready = new Map<string, boolean>()
     if (!prepared.ok) {
@@ -654,6 +750,19 @@ export class RunSupervisor {
       for (const [projectRoot, outcome] of prepared.projects) {
         if (outcome.ok) {
           ready.set(projectRoot, outcome.newVolumes)
+          // An image that didn't build: it and what needs it stay blocked, the rest start.
+          const leftOut = outcome.leftOut ?? {}
+          for (const step of run.steps) {
+            const ref = step.step.docker
+            if (ref?.projectRoot !== projectRoot) continue
+            const sentence = leftOut[ref.service]
+            if (sentence !== undefined) step.refused = sentence
+          }
+          for (const [service, sentence] of Object.entries(leftOut)) {
+            if (sentence.startsWith(buildFailedSentence(service, 'others-start'))) {
+              run.dockerNotices.push({ projectRoot, kind: 'switch-failed', detail: sentence })
+            }
+          }
           continue
         }
         run.dockerNotices.push({ projectRoot, kind: 'switch-failed', detail: outcome.detail })
@@ -664,12 +773,20 @@ export class RunSupervisor {
       if (step.step.docker !== undefined && step.status === 'starting') this.#set(run, step, { status: 'idle', detail: null })
     }
     this.#report(run)
-    this.#launch(run, launch, { force: false, waitSettledOnly: false })
+    this.#launch(run, launch.filter((step) => !startedEarly.has(step)), { force: false, waitSettledOnly: false })
 
     for (const [projectRoot, newVolumes] of ready) {
       const groupPlan = run.dockerPlans.get(projectRoot)
       if (groupPlan === undefined) continue
-      const steps = run.steps.filter((step) => step.step.docker?.projectRoot === projectRoot)
+      // The data commands wait for what they run against — the data services
+      // and the app — not for a slow front end that needs neither.
+      const needed = new Set([...groupPlan.plan.dataServices, ...(groupPlan.plan.appService !== null ? [groupPlan.plan.appService] : [])])
+      const steps = run.steps.filter(
+        (step) =>
+          step.step.docker?.projectRoot === projectRoot &&
+          step.refused === null &&
+          (needed.size === 0 || needed.has(step.step.docker.service)),
+      )
       const oks = await Promise.all(steps.map((step) => step.gate.promise))
       if (stale()) return
       if (oks.some((ok) => !ok)) {
@@ -917,6 +1034,14 @@ export class RunSupervisor {
       step.gate.resolve(false)
       return
     }
+    const cover = this.#coveringStep(run, step)
+    if (cover !== null) {
+      // Docker wins: the service that does this step's job is going, so the
+      // step stays put. It does its job, so a step waiting on it goes on.
+      this.#set(run, step, { status: 'idle', exitCode: null, detail: null })
+      step.gate.resolve(true)
+      return
+    }
     const port = portOf(step.step)
     // A Docker step's port is held by this project's own containers (another
     // conversation's, or a run outside any): the switch recreates them, so a
@@ -968,6 +1093,26 @@ export class RunSupervisor {
     step.launchedAt = this.#now()
     this.#owned.set(info.terminalId, { run, step })
 
+    // A Docker service is ready when its container says so, never by its port.
+    const dockerRef = step.step.docker
+    const dockerPlan = dockerRef === undefined ? undefined : run.dockerPlans.get(dockerRef.projectRoot)
+    if (dockerRef !== undefined && dockerPlan !== undefined) {
+      const wait = this.#deps.docker.waitReady(dockerPlan, dockerRef.service)
+      step.wait = wait
+      this.#set(run, step, { status: 'waiting', detail: DOCKER_SENTENCE.waitingReady })
+      void wait.result.then((outcome) => {
+        if (step.wait !== wait) return
+        step.wait = null
+        if (outcome === 'ready') {
+          this.#set(run, step, { status: 'ready', detail: null })
+          step.gate.resolve(true)
+        } else if (outcome === 'timed-out') {
+          this.#set(run, step, { status: 'timed-out', detail: DOCKER_SENTENCE.notReadyInTime })
+          step.gate.resolve(false)
+        }
+      })
+      return
+    }
     const ready = step.step.ready
     if (ready === undefined) {
       this.#set(run, step, { status: 'running' })
@@ -1129,6 +1274,15 @@ export class RunSupervisor {
     return null
   }
 
+  /** The Docker step that does a local step's job while it is going, or null. */
+  #coveringStep(run: ScopeRun, step: StepRun): StepRun | null {
+    const cover = step.step.coveredBy
+    if (cover === undefined || step.step.docker !== undefined) return null
+    const key = dockerKeyOf(cover)
+    const docker = run.steps.find((candidate) => candidate.step.key === key)
+    return docker !== undefined && this.#isGoing(docker) ? docker : null
+  }
+
   #isGoing(step: StepRun): boolean {
     // A step being stopped is not "going" even before its process has exited.
     return (step.alive && !step.stopping) || step.status === 'waiting' || step.status === 'starting'
@@ -1166,6 +1320,13 @@ export class RunSupervisor {
     })
   }
 
+  /** `inDocker` for a local step held back by the Docker service that does its job. */
+  #inDockerOf(run: ScopeRun, step: StepRun): { inDocker?: string } {
+    const cover = step.step.coveredBy
+    if (cover === undefined || this.#isGoing(step) || this.#coveringStep(run, step) === null) return {}
+    return { inDocker: inDockerSentence(cover.service, step.step.name, cover.port) }
+  }
+
   #snapshot(run: ScopeRun): RunGroupState {
     const steps: RunStepState[] = run.steps.map((step) => ({
       key: step.step.key,
@@ -1178,6 +1339,8 @@ export class RunSupervisor {
       ...(step.step.unavailable !== undefined ? { notHere: true } : {}),
       ...(step.step.docker !== undefined ? { docker: { ...step.step.docker } } : {}),
       ...(step.offerReset ? { offerReset: true } : {}),
+      ...(step.building ? { building: true } : {}),
+      ...this.#inDockerOf(run, step),
     }))
     const state: RunGroupState = { scopeKey: run.key, active: this.#isActive(run), steps }
     if (run.dockerNotices.length > 0) state.dockerNotices = run.dockerNotices.map((notice) => ({ ...notice }))

@@ -68,3 +68,35 @@ describe('launchpad_set_script', () => {
     expect(textOf(res)).toContain('window gone')
   })
 })
+
+describe('docker_dev_setup_draft', () => {
+  function devFakes(threadId: string | null = 't1', wired = true) {
+    const delivered: Array<{ threadId: string; project: string; text: string }> = []
+    const deps: LaunchpadToolDeps = {
+      threadId,
+      deliver: () => undefined,
+      ...(wired ? { deliverDevSetup: (proposal: { threadId: string; project: string; text: string }) => delivered.push(proposal) } : {}),
+    }
+    return { deps, delivered }
+  }
+
+  it('delivers the draft for its own conversation and says the person saves it', async () => {
+    const { deps, delivered } = devFakes()
+    const res = await launchpadToolHandlers(deps).setDevSetup({ project: ' shop ', setup: 'services:\n  web:\n    command: npm run dev\n' })
+    expect(res.isError).toBeUndefined()
+    expect(delivered).toEqual([{ threadId: 't1', project: 'shop', text: 'services:\n  web:\n    command: npm run dev\n' }])
+    expect(textOf(res)).toContain('The person checks and saves it.')
+  })
+
+  it('refuses a volume of its own, an empty draft, and a session with no conversation — delivering nothing', async () => {
+    const { deps, delivered } = devFakes()
+    expect((await launchpadToolHandlers(deps).setDevSetup({ project: 'shop', setup: 'services: {}\nvolumes:\n  x: {}\n' })).isError).toBe(true)
+    expect((await launchpadToolHandlers(deps).setDevSetup({ project: 'shop', setup: '  ' })).isError).toBe(true)
+    expect((await launchpadToolHandlers(deps).setDevSetup({ project: '', setup: 'services: {}' })).isError).toBe(true)
+    const orphan = devFakes(null)
+    expect((await launchpadToolHandlers(orphan.deps).setDevSetup({ project: 'shop', setup: 'services: {}' })).isError).toBe(true)
+    const unwired = devFakes('t1', false)
+    expect((await launchpadToolHandlers(unwired.deps).setDevSetup({ project: 'shop', setup: 'services: {}' })).isError).toBe(true)
+    expect([...delivered, ...orphan.delivered]).toEqual([])
+  })
+})

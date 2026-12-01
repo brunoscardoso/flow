@@ -397,7 +397,11 @@ describe('RunSetupStore — the Docker group', () => {
   const threads = fakeThreads({ t1: { projectRoot: ROOT, worktreePath: CHECKOUT, roots: [], rootWorktrees: [] } })
 
   /** `compose: false` is a project without a Compose file — the Run of a project before this feature existed. */
-  function store(compose: boolean, files: Record<string, string> = compose ? { [`${CHECKOUT}/compose.yaml`]: COMPOSE } : {}): { s: RunSetupStore; reads: string[] } {
+  function store(
+    compose: boolean,
+    files: Record<string, string> = compose ? { [`${CHECKOUT}/compose.yaml`]: COMPOSE } : {},
+    unticked: string[] = [],
+  ): { s: RunSetupStore; reads: string[] } {
     const reads: string[] = []
     const personal = fakePersonal()
     personal.setRunSetup(
@@ -425,6 +429,7 @@ describe('RunSetupStore — the Docker group', () => {
         overrides: { pathFor: (slug, id) => `/data/o/${slug}/${id}.yml` },
         slugOf: () => 'shop',
       }),
+      picks: { read: async () => new Set(unticked) },
     })
     return { s, reads }
   }
@@ -486,5 +491,33 @@ describe('RunSetupStore — the Docker group', () => {
     // Read from the thread's checkout, and again on the next resolve (Reload all).
     await s.resolve({ rootPath: ROOT, threadId: 't1' })
     expect(reads.filter((path) => path === `${CHECKOUT}/compose.yaml`)).toHaveLength(2)
+  })
+
+  it('an unticked command and an unticked service are left out of the Run, and listed as left out', async () => {
+    const all = await store(true).s.resolve({ rootPath: ROOT, threadId: 't1' })
+    expect(all.steps.map((step) => step.key)).toContain(`${ROOT}::docker:web`)
+    expect(all.leftOut).toBeUndefined()
+    const { s } = store(true, undefined, [`${ROOT}::docker:web`, `${ROOT}::mail`])
+    const resolution = await s.resolve({ rootPath: ROOT, threadId: 't1' })
+    expect(resolution.steps.map((step) => step.key)).toEqual([`${ROOT}::docker:db`, `${ROOT}::dev`])
+    expect(resolution.leftOut?.map((step) => step.key)).toEqual([`${ROOT}::mail`])
+    // The image build and the create read the group's services: the unticked one is not among them.
+    expect(resolution.docker?.[0]).toMatchObject({ services: ['db'], leftOut: ['web'] })
+    expect(dockerPlansOf(resolution).get(ROOT)?.group.services).toEqual(['db'])
+  })
+
+  it('every service unticked: the group is still listed, but nothing of it starts', async () => {
+    const { s } = store(true, undefined, [`${ROOT}::docker:db`, `${ROOT}::docker:web`])
+    const resolution = await s.resolve({ rootPath: ROOT, threadId: 't1' })
+    expect(resolution.docker?.[0]).toMatchObject({ services: [], leftOut: ['db', 'web'] })
+    expect(dockerPlansOf(resolution).size).toBe(0)
+    expect(resolution.steps.some((step) => step.docker !== undefined)).toBe(false)
+  })
+
+  it('outside a conversation an unticked command is left out too', async () => {
+    const { s } = store(false, {}, [`${ROOT}::dev`])
+    const resolution = await s.resolve({ rootPath: ROOT, threadId: null })
+    expect(resolution.steps.map((step) => step.key)).toEqual([`${ROOT}::db`, `${ROOT}::mail`])
+    expect(resolution.leftOut?.map((step) => step.key)).toEqual([`${ROOT}::dev`])
   })
 })

@@ -12,7 +12,7 @@
  * NO YAML DEPENDENCY. The app has none, and Compose files use a small part of
  * YAML. The reader below handles block maps, block sequences, flow sequences of
  * scalars, quoted and plain scalars, and block scalars (skipped). What it does
- * not understand — anchors, aliases, merge keys, tags, `extends`, `profiles`,
+ * not understand — anchors, aliases, merge keys, tags, `extends`,
  * volume names from environment variables — makes THAT service unreadable with
  * a sentence saying why. It is never guessed: a guessed mount is a thread
  * writing into another thread's data.
@@ -73,6 +73,8 @@ export interface ReadableComposeService {
   ports: ComposePort[]
   /** Port entries the reader could not resolve (environment variables, mismatched ranges), as written. */
   unresolvedPorts: string[]
+  /** The profiles it starts with; empty when it starts without one. */
+  profiles: string[]
 }
 
 export interface UnreadableComposeService {
@@ -369,6 +371,13 @@ function parseBlock(source: YLine[]): YNode {
   const value = (indent: number, rest: string, sameIndentSeq: boolean): YNode => {
     const next = lines[at]
     if (rest === '') {
+      // An inline list or map written over several lines (a health check's
+      // test, say): Flow reads none of those settings, so it is read past and
+      // marked as a value Flow did not follow.
+      if (next !== undefined && next.indent > indent && /^[[{]/.test(next.text)) {
+        skipDeeper(indent)
+        return { kind: 'special', why: 'flow-map' }
+      }
       if (next !== undefined && next.indent > indent) return block(next.indent)
       // Compose files often write a list at the key's own indentation.
       if (sameIndentSeq && next !== undefined && next.indent === indent && isSeqItem(next.text)) return seq(indent)
@@ -383,6 +392,11 @@ function parseBlock(source: YLine[]): YNode {
       // An anchor or tag on a nested block: read past it, report what it is.
       value(indent, '', sameIndentSeq)
       return { kind: 'special', why: rest.startsWith('&') ? 'anchor' : 'tag' }
+    }
+    if (/^[[{]/.test(rest) && !/[\]}]$/.test(rest) && at < lines.length && lines[at]!.indent > indent) {
+      // The same, opened on the key's own line.
+      skipDeeper(indent)
+      return { kind: 'special', why: 'flow-map' }
     }
     const node = inlineNode(rest)
     if (node.kind === 'scalar') {
@@ -480,7 +494,6 @@ const REASON = {
   empty: 'This service has no settings, so it runs as written.',
   reuse: 'This service reuses settings written elsewhere in the file, which Flow does not read yet, so it runs as written.',
   extends: "This service builds on another service's settings, which Flow does not read yet, so it runs as written.",
-  profiles: 'This service only starts with a chosen profile, so Flow leaves it as written.',
   variable:
     'One of its storage mounts is named through an environment variable, so Flow cannot tell which data it keeps.',
   mount: "One of its storage mounts is written in a way Flow doesn't read yet, so it runs as written.",
@@ -655,7 +668,6 @@ function describeService(name: string, body: YNode): ComposeService {
   if (body.kind !== 'map') return unreadable(name, REASON.empty)
   if (findReuse(body) !== null) return unreadable(name, REASON.reuse)
   if (entry(body, 'extends') !== undefined) return unreadable(name, REASON.extends)
-  if (entry(body, 'profiles') !== undefined) return unreadable(name, REASON.profiles)
 
   const buildNode = entry(body, 'build')
   let build: string | null = null
@@ -720,7 +732,19 @@ function describeService(name: string, body: YNode): ComposeService {
     mountsCode: binds.some((bind) => bind.code),
     ports,
     unresolvedPorts,
+    profiles: profilesOf(entry(body, 'profiles')),
   }
+}
+
+/**
+ * The profiles a service starts with. A service behind a profile only starts
+ * when one of them is chosen, so the runner names them: Start Docker means
+ * every service of the file.
+ */
+function profilesOf(node: YNode | undefined): string[] {
+  if (node === undefined) return []
+  const values = node.kind === 'seq' ? node.items.map((item) => scalar(item)) : [scalar(node)]
+  return values.filter((value): value is string => value !== null && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value))
 }
 
 // ─── sections of the file ────────────────────────────────────────────────────

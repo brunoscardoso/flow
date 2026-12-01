@@ -15,6 +15,25 @@ describe('stripAnsi', () => {
 })
 
 describe('LaunchpadLog', () => {
+  it('clears only the steps it is told to, keeps counting, and drops their unfinished lines', () => {
+    const log = new LaunchpadLog()
+    log.push('web', 'one\n')
+    log.push('db', 'ready\n')
+    log.push('web', 'two\npart')
+    const before = log.nextSeq
+    log.clear(['web'])
+    expect(text(log)).toEqual([['db', 'ready']])
+    expect(log.nextSeq).toBe(before)
+    log.push('web', 'ial\nthree\n')
+    expect(text(log)).toEqual([
+      ['db', 'ready'],
+      ['web', 'ial'],
+      ['web', 'three'],
+    ])
+    // A reader that had drawn up to before the clear gets only what came after it.
+    expect(log.since(before).map((line) => line.text)).toEqual(['ial', 'three'])
+  })
+
   it('splits chunks into lines, in arrival order across steps', () => {
     const log = new LaunchpadLog()
     log.push('web', 'VITE ready\r\nLocal: http://localhost:5173/\r\n')

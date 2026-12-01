@@ -15,9 +15,11 @@
  *
  * - `--project-directory <checkout>`: relative binds in the BASE file (`./src`,
  *   `./pgdata`) then resolve inside the thread's checkout, so they are already
- *   per thread and the override leaves them alone. Relative paths in an
- *   override resolve against the override file's own folder, which is Flow's
- *   data folder — so every host path this module writes is absolute.
+ *   per thread and the override leaves them alone. Compose v5 resolves
+ *   relative paths in every file against that folder too (checked with
+ *   `compose config`), but older releases resolved an extra file's paths
+ *   against its own folder — Flow's data folder — so every host path this
+ *   module writes is absolute and does not depend on the release.
  * - The same Compose project name as a run outside any thread, passed with
  *   `-p` (`composeProjectName` in `thread-docker.ts`): without it Compose names
  *   the project after `--project-directory`, i.e. the checkout's folder, and
@@ -191,8 +193,10 @@ export interface ThreadComposePlan {
   sharedBinds: Array<ThreadBind & { reason: string }>
   /** Named volumes left shared, each with why. */
   sharedVolumes: Array<{ volume: string; reason: string }>
-  /** Services run as written, without data of their own. */
+  /** Services that do not start: Flow couldn't read them, or the conversation skips them. Each with why. */
   unreadable: Array<{ service: string; reason: string }>
+  /** The profiles the started services need: Compose starts a profiled service only when one is named. */
+  profiles: string[]
   /** Services whose anonymous volumes the runner must renew on a switch. */
   anonymousVolumes: Array<{ service: string; target: string }>
   /** File-level things the description did not follow. */
@@ -211,6 +215,17 @@ export interface ThreadComposeInput {
   threadId: string
   /** The thread's checkout of the project — absolute, because override paths do not resolve against the project. */
   checkout: string
+  /**
+   * Services the conversation does not start, each with why (their code isn't
+   * in this checkout, or a person chose to run that project on this computer).
+   */
+  skip?: Readonly<Record<string, string>>
+  /**
+   * Folders that stand in for a bind's source, by the source as the file
+   * writes it: another project of the conversation, at its own checkout.
+   * Absolute.
+   */
+  codeSources?: Readonly<Record<string, string>>
 }
 
 /**
@@ -223,10 +238,17 @@ export function threadComposeOverride(input: ThreadComposeInput): ThreadComposeP
   if (!isAbsolute(input.checkout)) throw new Error(`A thread checkout must be an absolute path: '${input.checkout}'`)
   const checkout = normalize(input.checkout)
 
-  const readable = project.services.filter((service): service is ReadableComposeService => service.readable)
+  const skip = input.skip ?? {}
+  const codeSources = input.codeSources ?? {}
+  for (const source of Object.values(codeSources)) {
+    if (!isAbsolute(source)) throw new Error(`A folder that stands in for a project's code must be absolute: '${source}'`)
+  }
+  const readable = project.services.filter(
+    (service): service is ReadableComposeService => service.readable && skip[service.name] === undefined,
+  )
   const unreadable = project.services
-    .filter((service) => !service.readable)
-    .map((service) => ({ service: service.name, reason: service.readable ? '' : service.reason }))
+    .filter((service) => !service.readable || skip[service.name] !== undefined)
+    .map((service) => ({ service: service.name, reason: skip[service.name] ?? (service.readable ? '' : service.reason) }))
 
   // A named volume becomes the thread's when a readable service mounts it and
   // its declaration does not make it shared. One Compose forgot to declare is
@@ -283,6 +305,11 @@ export function threadComposeOverride(input: ThreadComposeInput): ThreadComposeP
         sharedBinds.push({ ...at, reason: SHARED_BIND.absolute })
       } else if (bind.outside) {
         sharedBinds.push({ ...at, reason: SHARED_BIND.outside })
+      } else if (codeSources[bind.source] !== undefined) {
+        // Another project of the conversation stands in for this folder.
+        const checkoutSource = normalize(codeSources[bind.source]!)
+        codeMounts.push({ ...at, checkoutSource })
+        binds.push({ type: 'bind', source: checkoutSource, target: bind.target, ...(bind.readOnly ? { read_only: true as const } : {}) })
       } else if (bind.code) {
         // Already true under `--project-directory <checkout>`; written out so
         // the checkout mount does not depend on how the runner was invoked.
@@ -329,6 +356,7 @@ export function threadComposeOverride(input: ThreadComposeInput): ThreadComposeP
     sharedBinds,
     sharedVolumes,
     unreadable,
+    profiles: [...new Set(readable.flatMap((service) => service.profiles))],
     anonymousVolumes,
     problems: [...project.problems],
     override,

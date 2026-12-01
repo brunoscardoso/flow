@@ -267,7 +267,8 @@ describe('describeCompose', () => {
     const services = describeCompose(text).services
     expect(services.map((s) => [s.name, s.readable])).toEqual([
       ['extended', false],
-      ['profiled', false],
+      // A service behind a profile is read like any other: Start Docker names its profiles.
+      ['profiled', true],
       ['merged', false],
       ['variable', false],
       ['fine', true],
@@ -277,6 +278,43 @@ describe('describeCompose', () => {
       expect(s.reason).toMatch(/^[A-Z].*\.$/)
       expect(s.reason).not.toMatch(/extends|profiles|\$|<<|`/)
     }
+  })
+
+  it('reads the profiles a service starts with', () => {
+    const services = describeCompose('services:\n  web:\n    image: x\n    profiles: [frontend, full]\n  db:\n    image: pg\n').services
+    expect(services.map((s) => (s.readable ? [s.name, s.profiles] : [s.name, null]))).toEqual([
+      ['web', ['frontend', 'full']],
+      ['db', []],
+    ])
+  })
+
+  it('reads past an inline list written over several lines, so the rest of the service is still read', () => {
+    const text = [
+      'services:',
+      '  core:',
+      '    image: x',
+      '    ports:',
+      '      - "8000:8000"',
+      '    healthcheck:',
+      '      test:',
+      '        [',
+      '          "CMD",',
+      '          "python",',
+      '          "-c",',
+      '          "import urllib.request;',
+      "            urllib.request.urlopen('http://localhost:8000/health')\",",
+      '        ]',
+      '      interval: 30s',
+      '',
+    ].join('\n')
+    const [core] = describeCompose(text).services
+    expect(core).toMatchObject({ name: 'core', readable: true })
+    expect(core?.readable === true ? core.ports.map((port) => port.published) : null).toEqual([8000])
+  })
+
+  it('still refuses ports written over several lines: a port Flow cannot read is never guessed', () => {
+    const [web] = describeCompose('services:\n  web:\n    image: x\n    ports:\n      [\n        "3000:3000",\n      ]\n').services
+    expect(web?.readable).toBe(false)
   })
 
   it('reads top-level volumes and which are shared whatever Flow does', () => {

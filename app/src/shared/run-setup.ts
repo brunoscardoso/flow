@@ -107,6 +107,18 @@ export interface ResolvedRunStep {
    * so a Save never writes one into a setup.
    */
   docker?: RunDockerStepRef
+  /**
+   * Set on a step that runs on this computer when a service of the
+   * conversation's Docker group does the same job — it publishes the step's
+   * port, or has the step's name. Docker wins: while that service is going,
+   * the step does not start. Never stored; added on every resolve.
+   */
+  coveredBy?: RunDockerCover
+}
+
+/** The Docker service that does a local step's job, and the port they share (null when they share a name). */
+export interface RunDockerCover extends RunDockerStepRef {
+  port: number | null
 }
 
 /** Which Compose service of which project a Docker-group step runs. */
@@ -132,12 +144,38 @@ export interface RunDockerGroup {
   dataServices: string[]
   /** The conversation's Docker volumes for this project. */
   volumes: string[]
-  /** Services run as written, without data of their own, each with why. */
-  unreadable: Array<{ service: string; reason: string }>
+  /**
+   * Services of the file that do not start, each with why: Flow couldn't read
+   * its settings (`unreadable`), its code folder is missing from this
+   * checkout (`no-code`), the question about which copy of another project
+   * it runs is open (`awaiting`), or a person chose to run that project on
+   * this computer (`local`).
+   */
+  unreadable: Array<{ service: string; reason: string; kind?: RunDockerSkipKind }>
+  /** Services a person unticked in the Run menu: Run all and Start Docker leave them out. Absent when none. */
+  leftOut?: string[]
+  /**
+   * Services that run another project of this conversation (the file binds
+   * that project's folder): whether they run the conversation's own copy of
+   * it. `choice` null means nobody has answered yet; the service does not
+   * start until someone does.
+   */
+  codeChoices: RunDockerCodeChoice[]
   /** Keys of hand-made steps the group replaced (they started one of the same services). */
   folded: string[]
   /** Sentences about what is shared whatever Flow does (a host folder, an outside volume). */
   notes: string[]
+}
+
+export type RunDockerSkipKind = 'unreadable' | 'no-code' | 'awaiting' | 'local'
+
+/** One service that runs another project's code, and the answer about which copy. */
+export interface RunDockerCodeChoice {
+  service: string
+  /** The project whose code it runs — another project of this conversation. */
+  sourceRoot: string
+  sourceName: string
+  choice: 'use' | 'skip' | null
 }
 
 /** Something the Run's Docker group has to tell the person. */
@@ -180,11 +218,19 @@ export interface RunStepState {
   /** Set on a Docker-group step: the service it runs. */
   docker?: RunDockerStepRef
   /**
+   * Set on a step that runs on this computer while the Docker service that
+   * does its job is going: a sentence saying so. The step does not start
+   * until that service stops.
+   */
+  inDocker?: string
+  /**
    * A Docker-group service that stopped right after a switch: `detail` holds
    * its last lines, and resetting the conversation's data is the way out
    * (an old volume a new image cannot read).
    */
   offerReset?: boolean
+  /** A Docker-group service whose image is being built before the conversation's services start. */
+  building?: boolean
 }
 
 /** Where a one-time action's run is: going, finished (any exit code), or its process was ended. */
@@ -778,6 +824,8 @@ export interface RunResolution {
    * that use it). Absent outside a conversation and for a project without one.
    */
   docker?: RunDockerGroup[]
+  /** Commands a person unticked in the Run menu: Run all leaves them out. Absent when none. */
+  leftOut?: ResolvedRunStep[]
 }
 
 // ─── the conversation's own data (the Docker group) ─────────────────────────
@@ -822,7 +870,7 @@ export interface RunThreadData {
   totalBytes: number | null
   /** Folders shared with the project and every conversation: their last name only. */
   sharedFolders: string[]
-  /** Services run as written, without data of their own, each with why. */
+  /** Services that don't start in Docker for this conversation, each with why. */
   unreadable: Array<{ service: string; reason: string }>
   /** Set when Docker could not be asked: a plain sentence. */
   problem: string | null
@@ -894,9 +942,41 @@ export type RunSaveAnswer = { ok: true; view: RunView } | { ok: false; reason: s
  * editor of ONE conversation. Never saved or run on its own: the person reviews
  * it in the editor and saves it.
  */
+/** A project's Docker dev setup, as the settings page edits it (dev-setup.ts). */
+export interface RunDevSetup {
+  /** False when the project has no Compose file: there is nothing to set up. */
+  available: boolean
+  /** The saved text; empty when there is none. */
+  text: string
+}
+
+/** What a check of a dev setup found, in plain words. */
+export interface RunDevSetupCheck {
+  ok: boolean
+  sentence: string
+  changed: string[]
+  mounted: string[]
+}
+
+/** A dev setup the agent drafted, delivered to the settings page; nothing is saved. */
+export interface RunDevSetupProposal {
+  threadId: string
+  /** The project's name as the agent gave it. */
+  project: string
+  text: string
+}
+
 export interface RunScriptProposal {
   threadId: string
   /** The one-time action's name, as the agent named it. */
   action: string
   script: string
 }
+
+/** The key of the step that runs one service of a project's Docker group — main and the Run menu share it. */
+export function dockerStepKey(projectRoot: string, service: string): string {
+  return `${projectRoot}::docker:${service}`
+}
+
+/** A step runs a command on this computer, or a Docker service — what the output's filter narrows to. */
+export type RunStepKind = 'commands' | 'docker'

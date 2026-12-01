@@ -45,14 +45,22 @@
  * (forbidden-pattern #12). The commands built for terminals are commands, not
  * sentences — they are what the tab runs.
  */
-import { basename, isAbsolute, join } from 'path'
+import { basename, isAbsolute, join, normalize } from 'path'
 
-import type { ResolvedRunStep, RunDockerGroup, RunReady } from '../../shared/run-setup'
-import { DEFAULT_READY_TIMEOUT_MS } from '../../shared/run-setup'
-import { readComposeDescription, type ComposeFs } from './compose-describe'
+import type { ResolvedRunStep, RunDockerCodeChoice, RunDockerCover, RunDockerGroup, RunDockerSkipKind, RunReady } from '../../shared/run-setup'
+import { DEFAULT_READY_TIMEOUT_MS, dockerStepKey } from '../../shared/run-setup'
+import { buildLoginEnv, withoutSecrets } from './build-logins'
+import { buildProgressReader, type BuildProgress } from './build-progress'
+import type { DevSetups } from './dev-setup'
+import { composeImageName, imageExists, imageKeyOf, keyedImageRepository, pruneKeyedImages, tagImage } from './image-cache'
+import type { ReadyOutcome, ReadyWait } from './ready-check'
+import type { CodeChoice, CodeChoices } from './code-choices'
+import { readComposeDescription, type ComposeDescription, type ComposeFs } from './compose-describe'
 import {
+  LABEL_PROJECT,
   LABEL_THREAD,
   projectDataSlug,
+  sanitizeProjectSlug,
   threadComposeOverride,
   type ThreadComposePlan,
   type ThreadPublishedPort,
@@ -64,8 +72,8 @@ import type { DataCommands, DetectedCommand } from './run-suggest'
 
 // ─── timeouts ────────────────────────────────────────────────────────────────
 
-/** Creating a thread's containers can pull images: give it room. */
-export const DOCKER_CREATE_TIMEOUT_MS = 10 * 60_000
+/** Creating a thread's containers can pull and build images the first time: give it room. */
+export const DOCKER_CREATE_TIMEOUT_MS = 30 * 60_000
 /** Stopping a live thread's services. */
 export const DOCKER_STOP_TIMEOUT_MS = 2 * 60_000
 /** Reading a service's last lines. */
@@ -78,10 +86,17 @@ export const EARLY_EXIT_LINES = 20
 // ─── sentences ───────────────────────────────────────────────────────────────
 
 export const DOCKER_SENTENCE = {
-  preparing: "Getting this conversation's services ready.",
+  preparing: "Getting this conversation's services ready. The first start builds them and can take several minutes.",
+  building: 'Building its image. The first build can take several minutes.',
+  waitsForImages: 'Starts once the images it needs are built.',
+  waitingReady: 'Started. Waiting for it to report that it is ready.',
+  notReadyInTime: "It didn't report that it is ready within 20 minutes. Its log may say why.",
+  codeMissing: "Its code isn't in this conversation's copy of the project, so it doesn't start.",
+  awaitingChoice: 'Flow is waiting for you to choose which copy of its code it runs.',
   stopFailed: "Docker couldn't stop the services of the conversation that was running, so this conversation's services didn't start.",
   overrideFailed: "Flow couldn't save this conversation's service settings, so its services didn't start.",
   createFailed: "Docker couldn't create this conversation's services, so they didn't start.",
+  buildLogin: "The build couldn't log in to download what it needs.",
   earlyExit: 'This service stopped right after starting. Resetting the conversation\'s data often fixes it when its data was made by an older version. Its last lines:',
   earlyExitNoLines: "This service stopped right after starting. Resetting the conversation's data often fixes it when its data was made by an older version.",
   notReady: "Some of this conversation's services aren't ready, so its database wasn't updated.",
@@ -90,6 +105,17 @@ export const DOCKER_SENTENCE = {
   noMigrations: "Flow didn't find a command that updates this project's database, so none ran.",
   migrationFailed: "Updating this conversation's database didn't finish, so the rest of its data steps didn't run.",
 } as const
+
+/** A service a person chose not to run in Docker: its project runs on this computer instead. */
+export function skippedForLocalSentence(sourceName: string): string {
+  return `You chose to run ${sourceName} on this computer, so this service doesn't start.`
+}
+
+/** A step on this computer whose job a Docker service of the conversation does. */
+export function inDockerSentence(service: string, step: string, port: number | null): string {
+  const what = port === null ? `${service} runs in Docker` : `${service} serves port ${port} in Docker`
+  return `${what}. Stop it in the Docker tab to run ${step} on this computer.`
+}
 
 export function portClashSentence(first: string, second: string, port: number): string {
   return `${first} and ${second} both use port ${port} on this computer, so this conversation's services can't start together. Change the port in one of them and press Start Docker again.`
@@ -105,6 +131,13 @@ export interface ComposeTarget {
   composeFile: string
   projectOverride: string | null
   overridePath: string
+  /**
+   * The project's dev setup for this conversation (dev-setup.ts), between the
+   * project's own files and the conversation's override; null when it has none.
+   */
+  devSetup?: string | null
+  /** The profiles the started services need, each passed to every call. */
+  profiles: string[]
 }
 
 /** One shell word: plain when it is safe as written, else single-quoted. */
@@ -126,16 +159,20 @@ export function composeBaseArgs(target: ComposeTarget): string[] {
     '-f',
     target.composeFile,
     ...(target.projectOverride !== null ? ['-f', target.projectOverride] : []),
+    ...(target.devSetup !== undefined && target.devSetup !== null ? ['-f', target.devSetup] : []),
     '-f',
     target.overridePath,
     '--project-directory',
     target.checkout,
+    ...target.profiles.flatMap((profile) => ['--profile', profile]),
   ]
 }
 
 /** (Re)create the thread's containers, renewing anonymous volumes, without starting them. */
-export function composeCreateArgs(target: ComposeTarget, services: readonly string[]): string[] {
-  return [...composeBaseArgs(target), 'up', '--no-start', '--renew-anon-volumes', ...services]
+export function composeCreateArgs(target: ComposeTarget, services: readonly string[], options: { noDeps?: boolean } = {}): string[] {
+  // `--no-deps` once the services they need already run: a create that also
+  // walked into them would recreate them under the person's feet.
+  return [...composeBaseArgs(target), 'up', '--no-start', '--renew-anon-volumes', ...(options.noDeps === true ? ['--no-deps'] : []), ...services]
 }
 
 /** One service, attached — what its terminal tab runs. */
@@ -230,6 +267,49 @@ export function foldHandMadeSteps(
   return { kept, folded }
 }
 
+// ─── which local steps Docker covers ─────────────────────────────────────────
+
+/**
+ * The local steps a service of the Docker group does the job of — Docker
+ * wins. A step is covered when a started service publishes the port it waits
+ * on, or has its name. Start Docker means everything in Docker: a covered step
+ * does not start while that service is going. Steps already in the group, and
+ * steps nothing covers, come back as they were.
+ */
+export function coverLocalSteps(
+  steps: readonly ResolvedRunStep[],
+  plans: Iterable<Pick<DockerGroupPlan, 'group' | 'plan'>>,
+): ResolvedRunStep[] {
+  const all = [...plans]
+  return steps.map((step) => {
+    if (step.docker !== undefined) return step
+    const port = step.ready?.kind === 'port' ? step.ready.port : null
+    let cover: RunDockerCover | null = null
+    if (port !== null) {
+      for (const { group, plan } of all) {
+        const hit = plan.publishedPorts.find(
+          (entry) => entry.published === port && entry.protocol.toLowerCase() === 'tcp' && group.services.includes(entry.service),
+        )
+        if (hit !== undefined) {
+          cover = { projectRoot: group.projectRoot, service: hit.service, port }
+          break
+        }
+      }
+    }
+    if (cover === null) {
+      const name = step.name.trim().toLowerCase()
+      for (const { group } of all) {
+        const service = group.services.find((candidate) => candidate.toLowerCase() === name)
+        if (service !== undefined) {
+          cover = { projectRoot: group.projectRoot, service, port: null }
+          break
+        }
+      }
+    }
+    return cover === null ? step : { ...step, coveredBy: cover }
+  })
+}
+
 // ─── ports ───────────────────────────────────────────────────────────────────
 
 const ALL_ADDRESSES = new Set(['', '0.0.0.0', '::'])
@@ -297,12 +377,17 @@ function readyPortOf(plan: ThreadComposePlan, service: string): RunReady | undef
   return port === undefined ? undefined : { kind: 'port', port: port.published }
 }
 
+/** The key of the step that runs one service of a project's Docker group. */
+export function dockerKeyOf(ref: { projectRoot: string; service: string }): string {
+  return dockerStepKey(ref.projectRoot, ref.service)
+}
+
 /** The group's steps: one per service, each running it attached in its own tab. */
 export function dockerStepsFor(groupPlan: DockerGroupPlan): ResolvedRunStep[] {
   const { group, plan, target } = groupPlan
   return group.services.map((service) => {
     const step: ResolvedRunStep = {
-      key: `${group.projectRoot}::docker:${service}`,
+      key: dockerKeyOf({ projectRoot: group.projectRoot, service }),
       projectRoot: group.projectRoot,
       projectName: group.projectName,
       cwd: group.checkout,
@@ -341,27 +426,119 @@ export function dockerPlansOf(resolution: object): ReadonlyMap<string, DockerGro
 
 export interface ThreadDockerSourceDeps {
   fs: ComposeFs
+  /** A folder's entries, or null when it is not a folder or cannot be read — tells an empty code folder from a real one. */
+  entries?: (path: string) => Promise<string[] | null>
+  /** The answers about which copy of another project a service runs. Without it nobody has answered. */
+  choices?: Pick<CodeChoices, 'read'>
   overrides: Pick<OverrideFiles, 'pathFor'>
   /** The slug — `projectDataSlug` in the app; injectable only for tests. */
   slugOf?: (projectRoot: string) => string
+  /** The projects' dev setups (dev-setup.ts). Absent: Compose files run as they are. */
+  devSetups?: Pick<DevSetups, 'threadCopy'>
+}
+
+/** A project of the conversation: its folder, its name, and the conversation's checkout of it. */
+export interface DockerScopeProject {
+  root: string
+  name: string
+  cwd: string
 }
 
 export interface RunDockerSource {
-  /** The project's Docker group for a conversation, or null (no readable Compose file). Never throws. */
-  groupFor(project: { root: string; name: string; cwd: string }, threadId: string): Promise<DockerGroupPlan | null>
+  /**
+   * The project's Docker group for a conversation, or null (no readable
+   * Compose file). `others` are the conversation's other projects: a service
+   * that binds one of them can run the conversation's own copy. Never throws.
+   */
+  groupFor(project: DockerScopeProject, threadId: string, others?: readonly DockerScopeProject[]): Promise<DockerGroupPlan | null>
+}
+
+/**
+ * The project of the conversation a bind's source stands for: the last part
+ * of the folder names it (its folder's name, or its name). A bind of the
+ * project's own folder never stands for another project.
+ */
+export function sourceProjectOf(source: string, others: readonly DockerScopeProject[]): DockerScopeProject | undefined {
+  const part = basename(source.replace(/[\\/]+$/, ''))
+  if (part === '' || part === '.' || part === '..') return undefined
+  const wanted = part.toLowerCase()
+  return others.find((other) => basename(other.root).toLowerCase() === wanted || other.name.toLowerCase() === wanted)
 }
 
 export function createThreadDockerSource(deps: ThreadDockerSourceDeps): RunDockerSource {
   const slugOf = deps.slugOf ?? projectDataSlug
+
+  /** True when a code folder is there and holds something: Docker makes an empty one in place of a missing one. */
+  async function present(path: string): Promise<boolean> {
+    try {
+      if (!(await deps.fs.exists(path))) return false
+      if (deps.entries === undefined) return true
+      const entries = await deps.entries(path)
+      return entries === null || entries.length > 0
+    } catch {
+      return true
+    }
+  }
+
+  /**
+   * What each service runs: another project of the conversation where the
+   * file binds one (the conversation's copy, once a person said so), and
+   * which services do not start — their code folder is missing, or the
+   * question is still open, or a person chose to run that project here.
+   */
+  async function codeOf(
+    project: DockerScopeProject,
+    threadId: string,
+    description: ComposeDescription,
+    others: readonly DockerScopeProject[],
+  ): Promise<{ skip: Record<string, string>; skipKinds: Record<string, RunDockerSkipKind>; codeSources: Record<string, string>; codeChoices: RunDockerCodeChoice[] }> {
+    const skip: Record<string, string> = {}
+    const skipKinds: Record<string, RunDockerSkipKind> = {}
+    const skipAs = (service: string, kind: RunDockerSkipKind, reason: string): void => {
+      if (skip[service] !== undefined) return
+      skip[service] = reason
+      skipKinds[service] = kind
+    }
+    const codeSources: Record<string, string> = {}
+    const codeChoices: RunDockerCodeChoice[] = []
+    for (const service of description.services) {
+      if (!service.readable) continue
+      for (const bind of service.binds) {
+        if (!bind.relative || bind.outside) continue
+        const source = sourceProjectOf(bind.source, others)
+        if (source !== undefined) {
+          let choice: CodeChoice | null = null
+          try {
+            choice = deps.choices === undefined ? null : await deps.choices.read(threadId, project.root, source.root)
+          } catch {
+            choice = null
+          }
+          if (!codeChoices.some((entry) => entry.service === service.name && entry.sourceRoot === source.root)) {
+            codeChoices.push({ service: service.name, sourceRoot: source.root, sourceName: source.name, choice })
+          }
+          if (choice === 'use') codeSources[bind.source] = source.cwd
+          else if (choice === 'skip') skipAs(service.name, 'local', skippedForLocalSentence(source.name))
+          else skipAs(service.name, 'awaiting', DOCKER_SENTENCE.awaitingChoice)
+          continue
+        }
+        // The project's own folder is there: the Compose file was read from it.
+        const own = normalize(bind.source) === '.'
+        if (bind.code && !own && !(await present(join(project.cwd, bind.source)))) skipAs(service.name, 'no-code', DOCKER_SENTENCE.codeMissing)
+      }
+    }
+    return { skip, skipKinds, codeSources, codeChoices }
+  }
+
   return {
-    groupFor: async (project, threadId) => {
+    groupFor: async (project, threadId, others = []) => {
       try {
         if (!isAbsolute(project.cwd)) return null
         // Read from the conversation's checkout on every resolve (FR-4).
         const compose = await readComposeDescription(project.cwd, deps.fs)
         if (compose === null) return null
         const projectSlug = slugOf(project.root)
-        const plan = threadComposeOverride({ project: compose.description, projectSlug, threadId, checkout: project.cwd })
+        const { skip, skipKinds, codeSources, codeChoices } = await codeOf(project, threadId, compose.description, others.filter((other) => other.root !== project.root && isAbsolute(other.cwd)))
+        const plan = threadComposeOverride({ project: compose.description, projectSlug, threadId, checkout: project.cwd, skip, codeSources })
         if (plan.readableServices.length === 0) return null
         const target: ComposeTarget = {
           projectName: composeProjectName(project.root, compose.text),
@@ -369,6 +546,8 @@ export function createThreadDockerSource(deps: ThreadDockerSourceDeps): RunDocke
           composeFile: join(plan.checkout, compose.file),
           projectOverride: compose.projectOverride === null ? null : join(plan.checkout, compose.projectOverride),
           overridePath: deps.overrides.pathFor(projectSlug, threadId),
+          devSetup: (await deps.devSetups?.threadCopy(projectSlug, threadId, plan.checkout)) ?? null,
+          profiles: [...plan.profiles],
         }
         const group: RunDockerGroup = {
           projectRoot: project.root,
@@ -378,7 +557,8 @@ export function createThreadDockerSource(deps: ThreadDockerSourceDeps): RunDocke
           services: [...plan.readableServices],
           dataServices: [...plan.dataServices],
           volumes: plan.volumes.map((volume) => volume.name),
-          unreadable: plan.unreadable.map((entry) => ({ ...entry })),
+          unreadable: plan.unreadable.map((entry) => ({ ...entry, kind: skipKinds[entry.service] ?? 'unreadable' })),
+          codeChoices,
           folded: [],
           notes: [
             ...plan.sharedVolumes.map((entry) => entry.reason),
@@ -401,8 +581,17 @@ export type DockerPrepareResult =
   | {
       ok: true
       /** Per project: ready to start (and whether its volumes were just made), or why not. */
-      projects: Map<string, { ok: true; newVolumes: boolean } | { ok: false; detail: string }>
+      projects: Map<string, DockerProjectOutcome>
     }
+
+/**
+ * One project after the switch: ready (and whether its volumes were just
+ * made), or why not. A ready project may still have services left out, each
+ * with its sentence: an image that didn't build, and the services that need it.
+ */
+export type DockerProjectOutcome =
+  | { ok: true; newVolumes: boolean; leftOut?: Record<string, string> }
+  | { ok: false; detail: string }
 
 /** One migration or seed of a group, through the guard. */
 export type DockerDataItem =
@@ -416,11 +605,33 @@ export interface RunDockerPort {
    * first, so the supervisor can mark their tabs stopped), write each
    * override and (re)create the containers. Never throws.
    */
-  prepare(input: { threadId: string; groups: DockerGroupPlan[]; beforeStop: (threadId: string) => void }): Promise<DockerPrepareResult>
+  prepare(input: {
+    threadId: string
+    groups: DockerGroupPlan[]
+    beforeStop: (threadId: string) => void
+    /** Each image as it starts and stops building. Optional: a caller that shows no progress passes none. */
+    onBuild?: (projectRoot: string, service: string, building: boolean) => void
+    /** Each new step of an image's build, as it begins. */
+    onBuildProgress?: (projectRoot: string, service: string, progress: BuildProgress) => void
+    /**
+     * Services created while the images still build — they need no image built
+     * here, nor anything that does — so they can start now. The outcome still
+     * lists the whole group.
+     */
+    onEarlyStart?: (projectRoot: string, services: string[]) => void
+    /** Build every image again, with a fresh base image, even when one was built for this code. */
+    rebuild?: boolean
+  }): Promise<DockerPrepareResult>
   /** The group's migrations (every Run) and seeds (new volumes only), each through the guard. Never throws. */
   dataCommands(groupPlan: DockerGroupPlan, newVolumes: boolean): Promise<{ items: DockerDataItem[]; notice: string | null }>
   /** A service's last lines, or null when Docker did not say. */
   lastLines(groupPlan: DockerGroupPlan, service: string): Promise<string | null>
+  /**
+   * Wait until this conversation's container for the service is ready: healthy
+   * when it has a health check, running when it has none. A published port is
+   * no proof — Docker's own forwarder answers it before the app listens.
+   */
+  waitReady(groupPlan: DockerGroupPlan, service: string): ReadyWait
   /** Stop every service of a conversation, in every project. Never throws; false when Docker did not manage it. */
   stopThread(threadId: string): Promise<boolean>
   openDocker(): Promise<OpenDockerResult>
@@ -444,6 +655,16 @@ export interface ThreadDockerDeps {
   slugOf?: (projectRoot: string) => string
   /** Waits between checks that the thread's containers run — a timer by default. */
   wait?: (ms: number) => Promise<void>
+  /**
+   * The person's `~/.netrc`, or null when there is none. Absent: a build's
+   * empty login pair stays empty (tests never read the real file).
+   */
+  netrc?: () => Promise<string | null>
+  /**
+   * `git`, for reading what a build context holds, so an image already built
+   * for the same code is reused (image-cache.ts). Absent: every start builds.
+   */
+  git?: DockerRunner
 }
 
 /** How long the data step waits for this thread's containers to run, and how often it looks. */
@@ -482,6 +703,55 @@ export function serviceEnvironmentsFrom(configJson: string): Record<string, Reco
   return out
 }
 
+/** Every service's command from `compose config`, as one line each; null when it cannot be read. */
+export function serviceCommandsFrom(configJson: string): Record<string, string> | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(configJson)
+  } catch {
+    return null
+  }
+  const services = typeof parsed === 'object' && parsed !== null ? (parsed as { services?: unknown }).services : undefined
+  if (typeof services !== 'object' || services === null) return null
+  const out: Record<string, string> = {}
+  for (const [name, service] of Object.entries(services as Record<string, unknown>)) {
+    const raw = typeof service === 'object' && service !== null ? (service as { command?: unknown }).command : undefined
+    const text = Array.isArray(raw) ? raw.filter((part) => typeof part === 'string').join(' ') : typeof raw === 'string' ? raw : ''
+    out[name] = text.replace(/\s+/g, ' ').trim()
+  }
+  return out
+}
+
+/** Words that only say how a tool is launched, never what it does. */
+const LAUNCHERS = [/^uv run /, /^poetry run /, /^pipenv run /, /^pdm run /, /^npx /, /^pnpm (exec |dlx )?/, /^yarn (run )?/, /^bunx /, /^bun (run )?/, /^python3? -m /]
+
+/** A command without its launcher: `uv run alembic upgrade head` → `alembic upgrade head`. */
+export function commandCore(command: string): string {
+  let core = command.replace(/\s+/g, ' ').trim()
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const launcher of LAUNCHERS) {
+      const next = core.replace(launcher, '')
+      if (next !== core) {
+        core = next
+        changed = true
+      }
+    }
+  }
+  return core
+}
+
+/**
+ * The started service that already runs a data command each time it starts —
+ * its own command holds the same tool and arguments — or null. Flow then does
+ * not run the command a second time.
+ */
+export function serviceRunningItself(command: string, commands: Readonly<Record<string, string>>, services: readonly string[]): string | null {
+  const core = commandCore(command)
+  if (core.split(' ').length < 2) return null
+  return services.find((service) => (commands[service] ?? '').includes(core)) ?? null
+}
+
 function lastLinesOf(text: string, count: number): string {
   return text
     .split(/\r?\n/)
@@ -494,6 +764,175 @@ function lastLinesOf(text: string, count: number): string {
 function withLines(sentence: string, output: string): string {
   const lines = lastLinesOf(output, 5)
   return lines === '' ? sentence : `${sentence} Docker said:\n${lines}`
+}
+
+/** How long a service may take to report ready, and how often Flow asks. */
+export const DOCKER_READY_TIMEOUT_MS = 20 * 60_000
+export const DOCKER_READY_INTERVAL_MS = 2_000
+
+/**
+ * Whether a container is ready, from `docker ps` State and Status: running and,
+ * when it has a health check, healthy. Docker writes the health in the Status
+ * (`Up 3 minutes (healthy)`, `(health: starting)`, `(unhealthy)`).
+ */
+export function containerReady(state: string, status: string): boolean {
+  if (state.trim().toLowerCase() !== 'running') return false
+  const health = /\((healthy|unhealthy|health: [a-z]+)\)/i.exec(status)?.[1]?.toLowerCase()
+  return health === undefined || health === 'healthy'
+}
+
+/** Where an image's build is: its step, then the instruction it runs. */
+export function buildProgressSentence(progress: BuildProgress): string {
+  return `Building its image · step ${progress.step} of ${progress.total}\n> ${progress.line}`
+}
+
+/** The sentence when one service's image didn't build. */
+export function buildFailedSentence(service: string, others: 'none-start' | 'others-start' = 'none-start'): string {
+  return others === 'none-start'
+    ? `The ${service} image didn't build, so this conversation's services didn't start.`
+    : `The ${service} image didn't build, so it doesn't start. The other services start.`
+}
+
+const BUILD_TARGET = /target ([\w.-]+): failed to solve/
+const BUILD_STEP_PREFIX = /^#\d+\s+\d+(?:\.\d+)?\s+/
+const DOCKERFILE_EXCERPT = /^\s*\d+\s*\|/
+const BUILD_ERROR = /\b(error|caused by|failed to fetch|unauthori[sz]ed|forbidden|denied|401|403|404)\b/i
+const BUILD_LOGIN = /\b(401|403|unauthori[sz]ed|forbidden|authentication|credentials)\b/i
+const BUILD_ERROR_LINES = 6
+
+/**
+ * Why `compose create` failed, in words. A build failure names the image and
+ * keeps the build's own error lines; the last lines of BuildKit's output are
+ * mostly the Dockerfile excerpt around the step, which says where and not why.
+ */
+export function createFailureDetail(output: string, others: 'none-start' | 'others-start' = 'none-start'): string {
+  const target = BUILD_TARGET.exec(output)
+  if (target === null) return withLines(DOCKER_SENTENCE.createFailed, output)
+  const errors = output
+    .split(/\r?\n/)
+    .map((line) => line.replace(BUILD_STEP_PREFIX, '').trimEnd())
+    .filter((line) => line.trim() !== '' && !DOCKERFILE_EXCERPT.test(line) && !/^-+$/.test(line.trim()))
+    .filter((line) => BUILD_ERROR.test(line))
+  const kept = [...new Set(errors)].slice(-BUILD_ERROR_LINES)
+  const sentence = buildFailedSentence(target[1] ?? '', others)
+  const login = kept.some((line) => BUILD_LOGIN.test(line)) ? ` ${DOCKER_SENTENCE.buildLogin}` : ''
+  const lines = kept.length > 0 ? kept.join('\n') : lastLinesOf(output, 5)
+  return lines === '' ? `${sentence}${login}` : `${sentence}${login} Docker said:\n${lines}`
+}
+
+/** The image a BuildKit failure names, or null when the failure wasn't a build. */
+export function failedBuildTarget(output: string): string | null {
+  return BUILD_TARGET.exec(output)?.[1] ?? null
+}
+
+/**
+ * The services Compose builds to create `services`: those with a build, among
+ * them and everything they need. Unreadable output → null (build as one).
+ */
+/**
+ * The services that need no image built here, nor anything that does, through
+ * every chain of what they need — they can be created while the images build.
+ * Empty when the configuration cannot be read.
+ */
+export function startsBeforeBuilds(configJson: string, services: readonly string[], building?: ReadonlySet<string>): string[] {
+  let table: Record<string, { build?: unknown; depends_on?: unknown } | null>
+  try {
+    const all = (JSON.parse(configJson) as { services?: unknown } | null)?.services
+    if (typeof all !== 'object' || all === null) return []
+    table = all as typeof table
+  } catch {
+    return []
+  }
+  const needsOf = (name: string): string[] => {
+    const raw = table[name]?.depends_on
+    if (Array.isArray(raw)) return raw.filter((entry): entry is string => typeof entry === 'string')
+    return typeof raw === 'object' && raw !== null ? Object.keys(raw) : []
+  }
+  // `building`: the services whose image is built on this start — the rest already have theirs.
+  const builds = (name: string): boolean =>
+    building !== undefined ? building.has(name) : table[name]?.build !== undefined && table[name]?.build !== null
+  return services.filter((service) => {
+    if (!(service in table)) return false
+    const seen = new Set<string>()
+    const queue = [service]
+    while (queue.length > 0) {
+      const name = queue.shift()!
+      if (seen.has(name)) continue
+      seen.add(name)
+      if (builds(name)) return false
+      queue.push(...needsOf(name))
+    }
+    return true
+  })
+}
+
+export function buildableIn(configJson: string, services: readonly string[]): string[] | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(configJson)
+  } catch {
+    return null
+  }
+  const all = (parsed as { services?: unknown } | null)?.services
+  if (typeof all !== 'object' || all === null) return null
+  const table = all as Record<string, { build?: unknown; depends_on?: unknown } | null>
+  const needsOf = (name: string): string[] => {
+    const raw = table[name]?.depends_on
+    if (Array.isArray(raw)) return raw.filter((entry): entry is string => typeof entry === 'string')
+    return typeof raw === 'object' && raw !== null ? Object.keys(raw) : []
+  }
+  const seen = new Set<string>()
+  const queue = [...services]
+  while (queue.length > 0) {
+    const name = queue.shift()!
+    if (seen.has(name) || !(name in table)) continue
+    seen.add(name)
+    queue.push(...needsOf(name))
+  }
+  return [...seen].filter((name) => table[name]?.build !== undefined && table[name]?.build !== null)
+}
+
+/** The sentence for a service left out because a service it needs didn't build. */
+export function needsFailedSentence(service: string): string {
+  return `It needs ${service}, whose image didn't build, so it doesn't start.`
+}
+
+/**
+ * Every service that needs `failed`, directly or through another, from the
+ * resolved Compose configuration Docker prints. Unreadable output → none.
+ */
+export function dependentsIn(configJson: string, failed: string): string[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(configJson)
+  } catch {
+    return []
+  }
+  const services = (parsed as { services?: unknown } | null)?.services
+  if (typeof services !== 'object' || services === null) return []
+  const needs = new Map<string, string[]>()
+  for (const [name, service] of Object.entries(services as Record<string, unknown>)) {
+    const raw = (service as { depends_on?: unknown } | null)?.depends_on
+    const list = Array.isArray(raw)
+      ? raw.filter((entry): entry is string => typeof entry === 'string')
+      : typeof raw === 'object' && raw !== null
+        ? Object.keys(raw)
+        : []
+    needs.set(name, list)
+  }
+  const out = new Set<string>()
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const [name, list] of needs) {
+      if (out.has(name) || name === failed) continue
+      if (list.some((need) => need === failed || out.has(need))) {
+        out.add(name)
+        grew = true
+      }
+    }
+  }
+  return [...out]
 }
 
 function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
@@ -544,7 +983,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
     }
   }
 
-  async function prepareNow({ threadId, groups, beforeStop }: Parameters<RunDockerPort['prepare']>[0]): Promise<DockerPrepareResult> {
+  async function prepareNow({ threadId, groups, beforeStop, onBuild, onBuildProgress, onEarlyStart, rebuild }: Parameters<RunDockerPort['prepare']>[0]): Promise<DockerPrepareResult> {
       const clash = publishedPortClash(groups.map((entry) => ({ projectName: entry.group.projectName, publishedPorts: entry.plan.publishedPorts })))
       if (clash !== null) {
         return { ok: false, kind: 'port-clash', detail: portClashSentence(clash.first, clash.second, clash.port), offerOpenDocker: false }
@@ -564,7 +1003,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
           // unreadable: the create below recreates the containers anyway
         }
       }
-      const projects = new Map<string, { ok: true; newVolumes: boolean } | { ok: false; detail: string }>()
+      const projects = new Map<string, DockerProjectOutcome>()
       for (const other of live) {
         beforeStop(other)
         if (!(await stopThread(other))) {
@@ -591,15 +1030,141 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
           projects.set(group.projectRoot, { ok: false, detail: DOCKER_SENTENCE.overrideFailed })
           continue
         }
-        const created = await runner.run(composeCreateArgs(target, group.services), {
-          cwd: target.checkout,
-          timeoutMs: DOCKER_CREATE_TIMEOUT_MS,
-        })
-        if (!created.ok) {
-          projects.set(group.projectRoot, { ok: false, detail: withLines(DOCKER_SENTENCE.createFailed, created.stderr || created.stdout) })
+        // Each image builds on its own, all at once, so every one that fails
+        // is known in one pass and each service can say it is building. An
+        // image that doesn't build leaves out itself and what needs it; the
+        // rest still start.
+        const leftOut: Record<string, string> = {}
+        let config: string | null = null
+        try {
+          const read = await runner.run([...composeBaseArgs(target), 'config', '--format', 'json'], {
+            cwd: target.checkout,
+            timeoutMs: DOCKER_STOP_TIMEOUT_MS,
+          })
+          if (read.ok) config = read.stdout
+        } catch {
+          config = null
+        }
+        const buildable = config === null ? null : buildableIn(config, group.services)
+        // Logins a build asks for and nobody gave it, from the person's own
+        // netrc — passed to these calls only, and removed from what is shown.
+        const loginEnv: Record<string, string> = {}
+        if (config !== null && buildable !== null && deps.netrc !== undefined) {
+          const reads = { netrc: deps.netrc, readFile: (path: string) => deps.fs.readFile(path) }
+          for (const service of buildable) Object.assign(loginEnv, await buildLoginEnv(config, service, reads))
+        }
+        const callEnv = Object.keys(loginEnv).length === 0 ? {} : { env: loginEnv }
+        // An image already built for exactly this code is reused: the shared
+        // name is pointed at it and nothing builds (image-cache.ts).
+        const keyed = new Map<string, string>()
+        const reused = new Set<string>()
+        if (config !== null && buildable !== null && buildable.length > 0 && deps.git !== undefined) {
+          // A rebuild looks the keys up (to keep the new images under them) but reuses nothing.
+          const reads = { git: deps.git, readFile: (path: string) => deps.fs.readFile(path) }
+          const slug = slugOf(group.projectRoot)
+          await Promise.all(
+            buildable.map(async (service) => {
+              const key = await imageKeyOf(config!, service, reads)
+              if (key === null) return
+              const ref = `${keyedImageRepository(slug, service)}:${key}`
+              keyed.set(service, ref)
+              if (rebuild === true || !(await imageExists(runner, ref))) return
+              if (await tagImage(runner, ref, composeImageName(config!, target.projectName, service))) reused.add(service)
+            }),
+          )
+        }
+        const toBuild = buildable === null ? null : buildable.filter((service) => !reused.has(service))
+        let firstBuildFailure: string | null = null
+        // What needs no image built here starts while the images build.
+        const early =
+          config !== null && toBuild !== null && toBuild.length > 0 ? startsBeforeBuilds(config, group.services, new Set(toBuild)) : []
+        let earlyCreated: string[] = []
+        const earlyTask = async (): Promise<void> => {
+          if (early.length === 0) return
+          try {
+            const created = await runner.run(composeCreateArgs(target, early), { cwd: target.checkout, timeoutMs: DOCKER_CREATE_TIMEOUT_MS, ...callEnv })
+            if (!created.ok) return
+            earlyCreated = early
+            onEarlyStart?.(group.projectRoot, early)
+          } catch {
+            // not created early: the create below makes them with the rest
+          }
+        }
+        if (toBuild !== null && toBuild.length > 0) {
+          const builds = toBuild.map(async (service) => {
+              onBuild?.(group.projectRoot, service, true)
+              try {
+                const built = await runner.run([...composeBaseArgs(target), 'build', ...(rebuild === true ? ['--pull'] : []), service], {
+                  cwd: target.checkout,
+                  timeoutMs: DOCKER_CREATE_TIMEOUT_MS,
+                  ...callEnv,
+                  ...(onBuildProgress === undefined
+                    ? {}
+                    : { onOutput: buildProgressReader((progress) => onBuildProgress(group.projectRoot, service, progress)) }),
+                })
+                const ref = keyed.get(service)
+                if (built.ok && ref !== undefined && config !== null) {
+                  // Kept under its key, so the next start with this code reuses it.
+                  if (await tagImage(runner, composeImageName(config, target.projectName, service), ref)) {
+                    await pruneKeyedImages(runner, ref.slice(0, ref.lastIndexOf(':')), ref.slice(ref.lastIndexOf(':') + 1))
+                  }
+                }
+                if (!built.ok) {
+                  const output = withoutSecrets(`${built.stdout}\n${built.stderr}`, loginEnv)
+                  const named = failedBuildTarget(output) === null ? `target ${service}: failed to solve\n${output}` : output
+                  leftOut[service] = createFailureDetail(named, 'others-start')
+                  firstBuildFailure ??= createFailureDetail(named)
+                }
+              } catch {
+                leftOut[service] = buildFailedSentence(service, 'others-start')
+                firstBuildFailure ??= buildFailedSentence(service)
+              } finally {
+                onBuild?.(group.projectRoot, service, false)
+              }
+            })
+          await Promise.all([...builds, earlyTask()])
+          for (const image of Object.keys(leftOut)) {
+            for (const dependent of dependentsIn(config ?? '', image)) {
+              if (!(dependent in leftOut)) leftOut[dependent] = needsFailedSentence(image)
+            }
+          }
+        }
+        let remaining = group.services.filter((service) => !(service in leftOut) && !earlyCreated.includes(service))
+        const startedSome = earlyCreated.length > 0
+        let failure: string | null = remaining.length === 0 && !startedSome ? firstBuildFailure ?? DOCKER_SENTENCE.createFailed : null
+        // The create is the safety net: what it still fails to build is left
+        // out the same way. One more try per image left out, never more.
+        while (failure === null && remaining.length > 0) {
+          const created = await runner.run(composeCreateArgs(target, remaining, { noDeps: startedSome }), {
+            cwd: target.checkout,
+            timeoutMs: DOCKER_CREATE_TIMEOUT_MS,
+            ...callEnv,
+          })
+          if (created.ok) break
+          const output = withoutSecrets(`${created.stdout}\n${created.stderr}`, loginEnv)
+          const detail = createFailureDetail(output)
+          const image = failedBuildTarget(output)
+          if (image === null || image in leftOut) {
+            failure = detail
+            break
+          }
+          leftOut[image] = createFailureDetail(output, 'others-start')
+          const dependents = config === null ? [] : dependentsIn(config, image)
+          for (const dependent of dependents) if (!(dependent in leftOut)) leftOut[dependent] = needsFailedSentence(image)
+          remaining = remaining.filter((service) => !(service in leftOut))
+          if (remaining.length === 0) {
+            if (!startedSome) failure = detail
+            break
+          }
+        }
+        if (failure !== null) {
+          projects.set(group.projectRoot, { ok: false, detail: failure })
           continue
         }
-        projects.set(group.projectRoot, { ok: true, newVolumes })
+        projects.set(
+          group.projectRoot,
+          Object.keys(leftOut).length > 0 ? { ok: true, newVolumes, leftOut } : { ok: true, newVolumes },
+        )
       }
       return { ok: true, projects }
   }
@@ -631,13 +1196,14 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
     return false
   }
 
-  async function serviceEnvironments(target: ComposeTarget): Promise<Record<string, Record<string, string>> | null> {
+  /** The resolved Compose file as JSON, or null when Docker did not say. */
+  async function resolvedConfig(target: ComposeTarget): Promise<string | null> {
     try {
       const result = await runner.run([...composeBaseArgs(target), 'config', '--format', 'json'], {
         cwd: target.checkout,
         timeoutMs: DOCKER_LOGS_TIMEOUT_MS,
       })
-      return result.ok ? serviceEnvironmentsFrom(result.stdout) : null
+      return result.ok ? result.stdout : null
     } catch {
       return null
     }
@@ -667,12 +1233,18 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
       }
       const addresses = [...new Set([...databaseAddressesFrom(fileEnv), ...databaseAddressesFrom(definedEnv(deps.processEnv))])]
 
-      const wanted: Array<{ kind: 'migration' | 'seed'; found: DetectedCommand }> = [
+      const asked: Array<{ kind: 'migration' | 'seed'; found: DetectedCommand }> = [
         ...found.migrations.map((entry) => ({ kind: 'migration' as const, found: entry })),
         ...(newVolumes ? found.seeds.map((entry) => ({ kind: 'seed' as const, found: entry })) : []),
       ]
       const notice = found.migrations.length === 0 ? DOCKER_SENTENCE.noMigrations : null
-      if (wanted.length === 0) return { items: [], notice }
+      if (asked.length === 0) return { items: [], notice }
+      // A service that updates (or fills) the database itself each time it
+      // starts already did this one: Flow does not run it a second time.
+      const config = await resolvedConfig(target)
+      const commands = config === null ? null : serviceCommandsFrom(config)
+      const wanted = commands === null ? asked : asked.filter(({ found: entry }) => serviceRunningItself(entry.command, commands, group.services) === null)
+      if (wanted.length === 0) return { items: [], notice: null }
       if (!(await ourServicesRun(groupPlan))) {
         return {
           items: wanted.map(({ kind }) => ({ kind, name: kind === 'migration' ? 'Update database' : 'Fill new database', refused: DOCKER_SENTENCE.notOurs })),
@@ -680,7 +1252,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
         }
       }
       const needsEnvironment = plan.appService !== null || wanted.some(({ found: entry }) => entry.service !== undefined)
-      const environments = needsEnvironment ? await serviceEnvironments(target) : null
+      const environments = needsEnvironment && config !== null ? serviceEnvironmentsFrom(config) : null
       const items: DockerDataItem[] = wanted.map(({ kind, found: entry }) => {
         const name = kind === 'migration' ? 'Update database' : 'Fill new database'
         const guarded = guardMigration({
@@ -718,6 +1290,51 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
 
     async dataCommands(groupPlan, newVolumes) {
       return dataCommandsNow(groupPlan, newVolumes)
+    },
+
+    waitReady(groupPlan, service) {
+      const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+      let cancelled = false
+      const slug = sanitizeProjectSlug(slugOf(groupPlan.group.projectRoot))
+      const checks = Math.ceil(DOCKER_READY_TIMEOUT_MS / DOCKER_READY_INTERVAL_MS)
+      const result = (async (): Promise<ReadyOutcome> => {
+        for (let check = 0; check < checks; check += 1) {
+          if (cancelled) return 'cancelled'
+          if (check > 0) await wait(DOCKER_READY_INTERVAL_MS)
+          if (cancelled) return 'cancelled'
+          try {
+            const answer = await runner.run(
+              [
+                'ps',
+                '--all',
+                '--filter',
+                `label=${LABEL_PROJECT}=${slug}`,
+                '--filter',
+                `label=${LABEL_THREAD}=${groupPlan.plan.threadId}`,
+                '--filter',
+                `label=com.docker.compose.service=${service}`,
+                '--format',
+                '{{.State}}\t{{.Status}}',
+              ],
+              { timeoutMs: DOCKER_STOP_TIMEOUT_MS },
+            )
+            if (!answer.ok) continue
+            const line = answer.stdout.split(/\r?\n/).find((entry) => entry.trim() !== '')
+            if (line === undefined) continue
+            const [state = '', status = ''] = line.split('\t')
+            if (containerReady(state, status)) return 'ready'
+          } catch {
+            // unanswered: ask again
+          }
+        }
+        return cancelled ? 'cancelled' : 'timed-out'
+      })()
+      return {
+        result,
+        cancel: () => {
+          cancelled = true
+        },
+      }
     },
 
     async lastLines(groupPlan, service) {

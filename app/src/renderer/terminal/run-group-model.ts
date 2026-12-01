@@ -8,9 +8,11 @@
  * Main owns the Run (allowed-pattern #14); this only draws the state it reports.
  */
 import {
+  dockerStepKey,
   scriptLineCount,
   type ResolvedRunStep,
   type RunDockerElsewhere,
+  type RunDockerSkipKind,
   type RunDockerNotice,
   type RunGroupState,
   type RunOnceState,
@@ -64,10 +66,21 @@ export const RUN_STRINGS = {
 /** Every fixed sentence of the Run menu's Docker group — scanned by the test for #12. */
 export const DOCKER_STRINGS = {
   heading: 'Docker',
+  leftOut: 'Left out',
+  pickOnTitle: 'Run all starts it. Untick to leave it out.',
+  pickOffTitle: 'Run all leaves it out. Tick to put it back.',
+  pickBusyTitle: 'Stop it first to leave it out.',
   localHeading: 'This computer',
-  startSentence: "Starts this project's containers with this thread's own data.",
+  startSentence: "Starts every service of this thread's projects in Docker, with this thread's own data. Commands that do the same job don't start.",
   startDocker: 'Start Docker',
-  startDockerTitle: "Start this thread's Docker services. The steps on this computer are left as they are.",
+  startDockerTitle: "Start every Docker service of this thread. Commands that do the same job on this computer stop.",
+  inDocker: 'Running in Docker',
+  building: 'Building',
+  skippedNoCode: 'Code not in this thread',
+  skippedAwaiting: 'Waiting for your answer',
+  skippedLocal: 'Runs on this computer',
+  skippedUnreadable: 'Not started',
+  codeAskUse: 'Use it and start',
   switchToThread: 'Switch to this thread',
   switchTitle: "Stop the other thread's Docker services and start this thread's own data",
   anotherThread: 'another thread',
@@ -75,6 +88,7 @@ export const DOCKER_STRINGS = {
   liveHereTitle: "The data running now is this thread's own.",
   reloadAllTitle: 'Restart every Docker service',
   stopAllTitle: 'Stop every Docker service',
+  rebuildTitle: "Rebuild images and restart: builds every image again, even if its code hasn't changed",
   manage: 'Manage containers…',
   manageTitle: "See this thread's services and data, restart them, or reset the data",
   openDocker: 'Open Docker',
@@ -437,8 +451,41 @@ export interface RunMenuStepRow {
   /** "port 5432", "Starting", "Stopped"… */
   note: string
   title: string
+  /** Shown dimmed: it does not run here (its job runs in Docker, or the service does not start). */
+  dim?: boolean
   /** Its tab, when it has one: pressing the row shows it. */
   terminalId: string | null
+  /** The tick that says whether Run all starts it — kept on this computer for its project. */
+  pick?: RunMenuPick
+}
+
+export interface RunMenuPick {
+  on: boolean
+  /** A step that is going cannot be left out until it stops. */
+  disabled: boolean
+  title: string
+}
+
+/** The tick of a step Run all starts. */
+function pickOf(step: Pick<RunStepState, 'status'>): RunMenuPick {
+  const busy = LIVE_STATUSES.has(step.status)
+  return { on: true, disabled: busy, title: busy ? DOCKER_STRINGS.pickBusyTitle : DOCKER_STRINGS.pickOnTitle }
+}
+
+const LIVE_STATUSES: ReadonlySet<string> = new Set(['waiting', 'starting', 'running', 'ready'])
+
+/** A step a person unticked: dimmed, with its tick off. */
+function leftOutRow(key: string, name: string): RunMenuStepRow {
+  return {
+    key,
+    name,
+    tone: 'off',
+    note: DOCKER_STRINGS.leftOut,
+    title: DOCKER_STRINGS.pickOffTitle,
+    terminalId: null,
+    dim: true,
+    pick: { on: false, disabled: false, title: DOCKER_STRINGS.pickOffTitle },
+  }
 }
 
 /** A data step of the Docker group ("Update database"): its run and how it went. */
@@ -484,6 +531,8 @@ export interface DockerMenuGroup {
   canReload: boolean
   canStop: boolean
   services: RunMenuStepRow[]
+  /** Services of the file that do not start, dimmed, each with a short why and the full sentence on hover. */
+  skipped: RunMenuStepRow[]
   data: DockerDataRow[]
   notices: DockerNoticeFace[]
   /** "Manage containers…" is offered (the scope is a thread). */
@@ -523,8 +572,9 @@ export function launchpadMenu(view: RunView | null, dockerElsewhere: RunDockerEl
   // Active only because Start Docker ran: Run all still starts the local steps.
   const stepStates = view?.state.steps ?? []
   const isGoing = (status: string): boolean => status === 'waiting' || status === 'starting' || status === 'running' || status === 'ready'
+  const covered = new Set((view?.resolution.steps ?? []).filter((step) => step.coveredBy !== undefined).map((step) => step.key))
   const onlyDockerGoing =
-    stepStates.some((step) => step.docker === undefined && !isGoing(step.status)) &&
+    stepStates.some((step) => step.docker === undefined && !covered.has(step.key) && !isGoing(step.status)) &&
     stepStates.every((step) => !isGoing(step.status) || step.docker !== undefined)
   const active = (view?.state.active ?? false) && !onlyDockerGoing
   const face = pillFace(view)
@@ -536,7 +586,11 @@ export function launchpadMenu(view: RunView | null, dockerElsewhere: RunDockerEl
       shown: services > 0,
       disabled: services === 0 || active,
       title: services === 0 ? RUN_STRINGS.runAllNone : active ? RUN_STRINGS.runAllGoing : RUN_STRINGS.runTitle,
-      summary: runAllSummary(docker !== null, localStepRows(view).length),
+      // Commands a Docker service does the job of run in Docker, not here.
+      summary: runAllSummary(
+        docker === null ? false : dockerCount(view),
+        (view?.resolution.steps ?? []).filter((step) => step.docker === undefined && (docker === null || step.coveredBy === undefined)).length,
+      ),
     },
     reloadAll: face.canReload,
     stopAll: face.canStop,
@@ -571,10 +625,24 @@ export const RUN_MENU_TAB_STRINGS = {
 } as const
 
 /** What Run all starts, beside it in the footer: "Docker and 4 commands", "1 command", "Docker". */
-export function runAllSummary(docker: boolean, steps: number): string {
+/** How many Docker services Run all starts, of how many the thread has (left-out ones counted). */
+function dockerCount(view: RunView | null): { on: number; total: number } {
+  const groups = view?.resolution.docker ?? []
+  const on = groups.reduce((sum, group) => sum + group.services.length, 0)
+  return { on, total: on + groups.reduce((sum, group) => sum + (group.leftOut?.length ?? 0), 0) }
+}
+
+/**
+ * What Run all starts, beside it: "Docker and 3 commands", or "Docker 4 of 6
+ * and 3 commands" when services were unticked. `docker` false: no Docker group.
+ */
+export function runAllSummary(docker: boolean | { on: number; total: number }, steps: number): string {
   const counted = steps === 0 ? '' : `${steps} ${steps === 1 ? 'command' : 'commands'}`
-  if (docker && counted !== '') return `Docker and ${counted}`
-  if (docker) return 'Docker'
+  const partial = typeof docker === 'object' && docker.on < docker.total
+  const shown = typeof docker === 'object' ? docker.on > 0 : docker
+  const name = partial && typeof docker === 'object' ? `Docker ${docker.on} of ${docker.total}` : 'Docker'
+  if (shown && counted !== '') return `${name} and ${counted}`
+  if (shown) return name
   return counted
 }
 
@@ -650,7 +718,7 @@ export function stepRow(step: RunStepState, port: number | null): RunMenuStepRow
       note = port === null ? 'Running' : `port ${port}`
       break
     case 'starting':
-      note = 'Starting'
+      note = step.building === true ? DOCKER_STRINGS.building : 'Starting'
       break
     case 'waiting':
       note = 'Waiting'
@@ -671,6 +739,11 @@ export function stepRow(step: RunStepState, port: number | null): RunMenuStepRow
     default:
       note = 'Not started'
   }
+  if (step.inDocker !== undefined && step.status === 'idle') {
+    return { key: step.key, name: step.name, tone: 'off', note: DOCKER_STRINGS.inDocker, title: step.inDocker, terminalId: step.terminalId, dim: true }
+  }
+  // A Docker service not started yet shows the port it will answer on.
+  if (step.docker !== undefined && step.status === 'idle' && step.terminalId === null && port !== null) note = `port ${port}`
   // A Docker step's detail can hold a service's last lines: the hover keeps
   // only the sentence before them.
   const title = splitDetail(tab.tooltip).sentence
@@ -819,8 +892,16 @@ export function dockerMenuGroup(view: RunView | null, elsewhere: RunDockerElsewh
       detail: null,
       docker: step.docker,
     }))
-  const steps = [...stateSteps, ...fromSetup]
-  const services = steps.map((step) => stepRow(step, portOf(view, step.key)))
+  const unticked = new Set(
+    groups.flatMap((group) => (group.leftOut ?? []).map((service) => dockerStepKey(group.projectRoot, service))),
+  )
+  const steps = [...stateSteps, ...fromSetup].filter((step) => !unticked.has(step.key))
+  const services = [
+    ...steps.map((step) => ({ ...stepRow(step, portOf(view, step.key)), pick: pickOf(step) })),
+    ...groups.flatMap((group) =>
+      (group.leftOut ?? []).map((service) => leftOutRow(dockerStepKey(group.projectRoot, service), service)),
+    ),
+  ]
   const data = (view.state.once ?? []).filter((once) => once.key.includes(DOCKER_DATA_KEY)).map(dataRow)
   const notices: DockerNoticeFace[] = []
   const seen = new Set<string>()
@@ -834,10 +915,19 @@ export function dockerMenuGroup(view: RunView | null, elsewhere: RunDockerElsewh
   const started = stateSteps.some((step) => step.status !== 'idle' || step.terminalId !== null)
   const going = stateSteps.some((step) => LIVE.has(step.status))
   const running = stateSteps.some((step) => DOCKER_GOING.has(step.status))
-  const serviceNames = groups
-    .flatMap((group) => group.services)
-    .filter((name, index, all) => all.indexOf(name) === index)
-    .join(', ')
+  const skipped: RunMenuStepRow[] = groups.flatMap((group) =>
+    group.unreadable.map((entry) => ({
+      key: `${group.projectRoot}::skipped:${entry.service}`,
+      name: entry.service,
+      tone: 'off' as const,
+      note: skippedNote(entry.kind),
+      title: entry.reason,
+      terminalId: null,
+      dim: true,
+    })),
+  )
+  const total = groups.reduce((sum, group) => sum + group.services.length + (group.leftOut?.length ?? 0) + group.unreadable.length, 0)
+  const serviceNames = `${total} ${total === 1 ? 'service' : 'services'}`
   const mode: DockerMenuGroup['mode'] = running ? 'running' : elsewhere !== null && elsewhere.threadId !== view.resolution.scope.threadId ? 'switch' : 'start'
   return {
     mode,
@@ -853,9 +943,52 @@ export function dockerMenuGroup(view: RunView | null, elsewhere: RunDockerElsewh
     canReload: started,
     canStop: going,
     services,
+    skipped,
     data,
     notices,
     manage: view.resolution.scope.threadId !== null,
+  }
+}
+
+/** The short why beside a service that does not start. */
+function skippedNote(kind: RunDockerSkipKind | undefined): string {
+  switch (kind) {
+    case 'no-code':
+      return DOCKER_STRINGS.skippedNoCode
+    case 'awaiting':
+      return DOCKER_STRINGS.skippedAwaiting
+    case 'local':
+      return DOCKER_STRINGS.skippedLocal
+    default:
+      return DOCKER_STRINGS.skippedUnreadable
+  }
+}
+
+/** A Docker service that runs another project of this thread, still waiting for the answer about which copy. */
+export interface PendingCodeChoice {
+  projectRoot: string
+  service: string
+  sourceRoot: string
+  sourceName: string
+}
+
+/** The open questions before Start Docker (or Run all) can start everything. */
+export function pendingCodeChoices(view: RunView | null): PendingCodeChoice[] {
+  if (view === null || view.resolution.scope.threadId === null) return []
+  return (view.resolution.docker ?? []).flatMap((group) =>
+    group.codeChoices
+      .filter((entry) => entry.choice === null)
+      .map((entry) => ({ projectRoot: group.projectRoot, service: entry.service, sourceRoot: entry.sourceRoot, sourceName: entry.sourceName })),
+  )
+}
+
+/** The words of the one-time question: which copy of another project a service runs. */
+export function codeAskCopy(pending: PendingCodeChoice): { title: string; body: string; use: string; skip: string } {
+  return {
+    title: `${pending.service} runs ${pending.sourceName}'s code`,
+    body: `This thread has its own ${pending.sourceName}. ${pending.service} will run that copy, so what you change in this thread is what it serves. Skip it and ${pending.sourceName} runs on this computer instead.`,
+    use: DOCKER_STRINGS.codeAskUse,
+    skip: `Skip ${pending.service}`,
   }
 }
 
@@ -865,7 +998,7 @@ export function localStepRows(view: RunView | null): RunMenuStepRow[] {
   const byKey = new Map(view.state.steps.map((step) => [step.key, step]))
   return view.resolution.steps
     .filter((step) => step.docker === undefined)
-    .map((step) => {
+    .map((step): RunMenuStepRow => {
       const state: RunStepState = byKey.get(step.key) ?? {
         key: step.key,
         name: step.name,
@@ -875,8 +1008,9 @@ export function localStepRows(view: RunView | null): RunMenuStepRow[] {
         exitCode: null,
         detail: null,
       }
-      return stepRow(state, step.ready?.kind === 'port' ? step.ready.port : null)
+      return { ...stepRow(state, step.ready?.kind === 'port' ? step.ready.port : null), pick: pickOf(state) }
     })
+    .concat((view.resolution.leftOut ?? []).map((step) => leftOutRow(step.key, step.name)))
 }
 
 /** The menu's items in keyboard order (arrow keys move through them). */

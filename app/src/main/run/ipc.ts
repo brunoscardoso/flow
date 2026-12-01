@@ -16,9 +16,12 @@ import {
   type RunGroupState,
   type RunKeptData,
   type RunOpenDockerAnswer,
+  type RunDevSetup,
+  type RunDevSetupCheck,
   type RunResolution,
   type RunSaveChange,
   type RunScope,
+  type RunStepKind,
   type RunSuggestion,
   type RunThreadData,
   type RunThreadDataAnswer,
@@ -29,7 +32,7 @@ import { RunSetupError } from './run-setup-store'
 import { idleGroupState, type RunSupervisor } from './run-supervisor'
 
 export interface RunChannelDependencies {
-  supervisor: Pick<RunSupervisor, 'start' | 'startDocker' | 'reload' | 'stop' | 'apply' | 'state' | 'states' | 'onUpdated' | 'runOnce'>
+  supervisor: Pick<RunSupervisor, 'start' | 'startDocker' | 'reload' | 'stop' | 'reloadKind' | 'stopKind' | 'apply' | 'state' | 'states' | 'onUpdated' | 'runOnce'>
   setups: {
     resolve(scope: RunScope): Promise<RunResolution>
     save(scope: RunScope, change: RunSaveChange): Promise<void>
@@ -55,7 +58,11 @@ export interface RunChannelDependencies {
     restart(threadId: string): Promise<RunThreadDataAnswer>
     reset(threadId: string, request: { confirmed?: unknown }): Promise<RunThreadDataAnswer>
     liveThreads(): Promise<string[]>
+    /** Keep a person's answer about which copy of another project a service runs. Throws when it cannot be kept. */
+    chooseCode(threadId: string, projectRoot: string, sourceRoot: string, choice: 'use' | 'skip'): Promise<void>
   }
+  /** The steps a person ticks or unticks in the Run menu. Throws when a tick cannot be kept. */
+  picks: { write(stepKey: string, on: boolean): Promise<void> }
   /**
    * A conversation's Docker data at delete time: read when the delete confirm
    * opens; release stops its services if live, then removes its volumes.
@@ -75,6 +82,12 @@ export interface RunChannelDependencies {
   }
   /** Open Docker, when the Docker group could not start because it is not running. */
   openDocker: () => Promise<RunOpenDockerAnswer>
+  /** A project's Docker dev setup (dev-setup.ts), by its registered root. */
+  devSetup: {
+    read(rootPath: string): Promise<RunDevSetup>
+    save(rootPath: string, text: string): Promise<{ ok: boolean; detail?: string }>
+    check(rootPath: string, text: string): Promise<RunDevSetupCheck>
+  }
 }
 
 /** A refused request — the renderer sent something main will not act on. */
@@ -189,20 +202,39 @@ export function registerRunChannels(deps: RunChannelDependencies): () => void {
 
   // Start Docker / Switch to this thread: the conversation's Docker group
   // alone, through the switch. Local steps are left as they are.
-  handle('run:startDocker', (request) => supervisor.startDocker(scopeOf(request['scope'], 'run:startDocker')))
+  handle('run:startDocker', (request) =>
+    supervisor.startDocker(scopeOf(request['scope'], 'run:startDocker'), request['rebuild'] === true ? { rebuild: true } : {}),
+  )
 
   handle('run:reload', (request) => {
     const channel = 'run:reload'
     const scope = scopeOf(request['scope'], channel)
     const stepKey = request['stepKey'] === undefined ? undefined : requiredString(request['stepKey'], channel, 'stepKey')
     const force = request['force'] === true
+    const kind = kindOf(request['kind'], channel)
+    if (kind !== undefined) {
+      if (stepKey !== undefined) throw new RunRequestError(channel, 'kind and stepKey cannot both be given')
+      return supervisor.reloadKind(scope, kind)
+    }
     return supervisor.reload(scope, stepKey, force)
   })
+
+  // The output's filter: only the commands, or only the Docker services.
+  function kindOf(value: unknown, channel: string): RunStepKind | undefined {
+    if (value === undefined) return undefined
+    if (value === 'commands' || value === 'docker') return value
+    throw new RunRequestError(channel, 'kind must be commands or docker')
+  }
 
   handle('run:stop', (request) => {
     const channel = 'run:stop'
     const scope = scopeOf(request['scope'], channel)
     const stepKey = request['stepKey'] === undefined ? undefined : requiredString(request['stepKey'], channel, 'stepKey')
+    const kind = kindOf(request['kind'], channel)
+    if (kind !== undefined) {
+      if (stepKey !== undefined) throw new RunRequestError(channel, 'kind and stepKey cannot both be given')
+      return supervisor.stopKind(scope, kind)
+    }
     return supervisor.stop(scope, stepKey)
   })
 
@@ -231,6 +263,44 @@ export function registerRunChannels(deps: RunChannelDependencies): () => void {
   handle('run:dockerElsewhere', async (request) => {
     const scope = scopeOf(request['scope'], 'run:dockerElsewhere')
     return scope.threadId === null ? null : deps.threadDocker.elsewhere(scope)
+  })
+
+  // Which copy of another project a Docker service runs. Both projects are
+  // checked like a scope's; the choice is one of two words.
+  handle('run:dockerCodeChoice', async (request) => {
+    const channel = 'run:dockerCodeChoice'
+    const scope = scopeOf(request['scope'], channel)
+    if (scope.threadId === null) throw new RunRequestError(channel, 'a conversation scope is required')
+    const projectRoot = projectRootOf(request, channel, 'projectRoot')
+    const sourceRoot = projectRootOf(request, channel, 'sourceRoot')
+    const choice = request['choice']
+    if (choice !== 'use' && choice !== 'skip') throw new RunRequestError(channel, 'choice must be use or skip')
+    try {
+      await deps.threadDocker.chooseCode(scope.threadId, projectRoot, sourceRoot, choice)
+      return { ok: true }
+    } catch {
+      return { ok: false, detail: "Flow couldn't keep your answer. Nothing was changed." }
+    }
+  })
+
+  // A tick in the Run menu: whether Run all starts this step. The key must
+  // belong to a project the window may address.
+  handle('run:pickStep', async (request) => {
+    const channel = 'run:pickStep'
+    scopeOf(request['scope'], channel)
+    const stepKey = requiredString(request['stepKey'], channel, 'stepKey')
+    const separator = stepKey.indexOf('::')
+    if (separator <= 0 || stepKey.length > 4096 || deps.resolveRoot(stepKey.slice(0, separator)) === null) {
+      throw new RunRequestError(channel, 'stepKey must name a step of a project this window may address')
+    }
+    const on = request['on']
+    if (typeof on !== 'boolean') throw new RunRequestError(channel, 'on must be a boolean')
+    try {
+      await deps.picks.write(stepKey, on)
+      return { ok: true }
+    } catch {
+      return { ok: false, detail: "Flow couldn't keep your choice. Nothing was changed." }
+    }
   })
 
   // A CONVERSATION'S DATA AT DELETE TIME. `confirmed` must be the boolean
@@ -273,6 +343,19 @@ export function registerRunChannels(deps: RunChannelDependencies): () => void {
   })
 
   handle('run:liveThreads', () => deps.threadDocker.liveThreads())
+
+  function devSetupTextOf(request: Record<string, unknown>, channel: string): string {
+    const text = request['text']
+    if (typeof text !== 'string' || text.length > MAX_SETUP_JSON) throw new RunRequestError(channel, 'text must be a string')
+    return text
+  }
+  handle('run:devSetup', (request) => deps.devSetup.read(projectRootOf(request, 'run:devSetup')))
+  handle('run:saveDevSetup', (request) =>
+    deps.devSetup.save(projectRootOf(request, 'run:saveDevSetup'), devSetupTextOf(request, 'run:saveDevSetup')),
+  )
+  handle('run:checkDevSetup', (request) =>
+    deps.devSetup.check(projectRootOf(request, 'run:checkDevSetup'), devSetupTextOf(request, 'run:checkDevSetup')),
+  )
 
   const unsubscribe = supervisor.onUpdated((state) => deps.broadcastUpdated(state))
 
