@@ -11,7 +11,7 @@
  * touches a terminal: the panel moves the real xterm hosts (forbidden-pattern
  * #12: no command, path or setting name in any sentence here).
  */
-import type { RunGroupState, RunStepState } from '../../shared/run-setup'
+import type { RunGroupState, RunStepKind, RunStepState } from '../../shared/run-setup'
 import { orderRunTabs, stepTabFace, type OrderedRunTab, type RunDotTone } from './run-group-model'
 
 // ─── strings ─────────────────────────────────────────────────────────────────
@@ -28,9 +28,13 @@ export const LAUNCHPAD_TAB_STRINGS = {
   layoutGroup: 'How to show every step',
   wholeGroup: 'Every step',
   restartAll: 'Restart all',
-  restartAllTitle: 'Restart every step, in order',
+  restartAllTitle: 'Restart every step shown, in order',
+  startAll: 'Start all',
+  startAllTitle: 'Start every step shown, in order',
   stopAll: 'Stop all',
-  stopAllTitle: 'End every step and free its ports',
+  stopAllTitle: 'End every step shown and free its ports',
+  clearAll: 'Clear all',
+  clearAllTitle: 'Clear the output of every step shown. The steps keep running.',
   open: 'Open',
   openTitle: 'Show only this step, where you can type',
   restart: 'Restart',
@@ -46,6 +50,13 @@ export const LAUNCHPAD_TAB_STRINGS = {
   stepMenuTitle: 'Run step options',
   notStarted: 'Not started yet.',
   logEmpty: 'Nothing printed yet.',
+  filterGroup: 'Which steps to show',
+  filterBoth: 'Both',
+  filterBothTitle: 'Show the commands and the Docker services',
+  filterCommands: 'Commands',
+  filterCommandsTitle: 'Show only the steps that run on this computer',
+  filterDocker: 'Docker',
+  filterDockerTitle: 'Show only the Docker services',
 } as const
 
 // ─── tab ids ─────────────────────────────────────────────────────────────────
@@ -145,13 +156,32 @@ export interface GroupTabFace {
   /** The state, not the name: "3 of 4 running" (the header button already says Launchpad). */
   label: string
   tones: RunDotTone[]
+  /** At most three dots that stand for the group — never one per step (user decision 2026-11-30). */
+  dots: RunDotTone[]
   tooltip: string
 }
 
+/** The order a state earns a dot: what needs a look first. */
+const DOT_ORDER: readonly RunDotTone[] = ['bad', 'busy', 'ok', 'off']
+
 /**
- * What the group tab shows: one dot per step and what is running — "4 running",
- * "3 of 4 running", "Starting", "Stopped". No count: the dots already count the
- * steps, and the name lives on the Launchpad button beside the tabs
+ * Three dots for the whole group: one for each state present (needs a look,
+ * starting, running, stopped — in that order), the rest in the most common
+ * state. Fewer steps than three: one dot per step.
+ */
+export function groupDots(tones: readonly RunDotTone[]): RunDotTone[] {
+  if (tones.length <= 3) return [...tones]
+  const present = DOT_ORDER.filter((tone) => tones.includes(tone)).slice(0, 3)
+  const count = (tone: RunDotTone): number => tones.filter((candidate) => candidate === tone).length
+  const common = [...present].sort((a, b) => count(b) - count(a))[0]!
+  const out = [...present]
+  while (out.length < 3) out.splice(out.lastIndexOf(common) + 1, 0, common)
+  return out
+}
+
+/**
+ * What the group tab shows: three dots for the group and what is running — "4 running",
+ * "3 of 4 running", "Starting", "Stopped". The label carries the counts, and the name lives on the Launchpad button beside the tabs
  * (user decision 2026-11-18).
  */
 export function groupTabFace(steps: readonly RunStepState[]): GroupTabFace {
@@ -168,6 +198,7 @@ export function groupTabFace(steps: readonly RunStepState[]): GroupTabFace {
   return {
     label: groupTabLabel(steps.length, going, busy),
     tones,
+    dots: groupDots(tones),
     tooltip: `${LAUNCHPAD_TAB_STRINGS.label}: ${parts.join(', ')}`,
   }
 }
@@ -350,6 +381,72 @@ export class GroupViewMemory {
   setLayout(scopeKey: string, layout: GroupLayout): void {
     const view = this.#views.get(scopeKey) ?? DEFAULT_GROUP_VIEW
     this.#views.set(scopeKey, { ...view, layout })
+  }
+}
+
+// ─── which kind of step is shown ─────────────────────────────────────────────
+
+/** A step runs a command on this computer, or a Docker service. */
+export type StepKind = RunStepKind
+
+/** What the group shows: one kind, or both. */
+export type GroupFilter = StepKind | 'both'
+
+export function stepKind(step: Pick<RunStepState, 'docker'>): StepKind {
+  return step.docker === undefined ? 'commands' : 'docker'
+}
+
+/** The kind whose steps are going: one kind, 'both' when each has one going, null when nothing is going. */
+export function goingKind(steps: readonly RunStepState[]): GroupFilter | null {
+  let commands = false
+  let docker = false
+  for (const step of steps) {
+    if (!stepIsGoing(step)) continue
+    if (stepKind(step) === 'docker') docker = true
+    else commands = true
+  }
+  if (commands && docker) return 'both'
+  if (commands) return 'commands'
+  if (docker) return 'docker'
+  return null
+}
+
+/** The steps a filter keeps. */
+export function filterSteps<T extends Pick<RunStepState, 'docker'>>(steps: readonly T[], filter: GroupFilter): T[] {
+  return filter === 'both' ? [...steps] : steps.filter((step) => stepKind(step) === filter)
+}
+
+export interface GroupFilterView {
+  filter: GroupFilter
+  /** The switch is shown only when the group holds both kinds. */
+  offered: boolean
+}
+
+/**
+ * What each group shows, while the app runs. By default: the kind that was
+ * started last — pressing Play on the commands shows the commands, on Docker
+ * the Docker services. A person's pick holds until a different kind starts.
+ */
+export class GroupFilterMemory {
+  readonly #picked = new Map<string, { filter: GroupFilter; startedThen: GroupFilter | null }>()
+  readonly #started = new Map<string, GroupFilter>()
+
+  get(scopeKey: string, steps: readonly RunStepState[]): GroupFilterView {
+    const kinds = new Set(steps.map(stepKind))
+    if (kinds.size < 2) return { filter: 'both', offered: false }
+    const going = goingKind(steps)
+    if (going !== null) this.#started.set(scopeKey, going)
+    const started = this.#started.get(scopeKey) ?? null
+    const picked = this.#picked.get(scopeKey)
+    if (picked !== undefined) {
+      if (picked.startedThen === started) return { filter: picked.filter, offered: true }
+      this.#picked.delete(scopeKey)
+    }
+    return { filter: started ?? 'both', offered: true }
+  }
+
+  pick(scopeKey: string, filter: GroupFilter): void {
+    this.#picked.set(scopeKey, { filter, startedThen: this.#started.get(scopeKey) ?? null })
   }
 }
 

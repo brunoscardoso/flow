@@ -101,6 +101,8 @@ import {
 import { RUN_TONE_COLOR, RunGroupView } from './run-group-view'
 import {
   GroupViewMemory,
+  GroupFilterMemory,
+  filterSteps,
   groupMenu,
   groupTabFace,
   isGroupTabId,
@@ -112,6 +114,7 @@ import {
   separateStepMenu,
   serializeGrouped,
   stepKeyOfTerminal,
+  type GroupFilter,
   type GroupLayout,
   type GroupSelection,
   type GroupTabEntry,
@@ -292,8 +295,10 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
     },
     select: (selection) => selectInGroup(selection, true),
     setLayout: (next) => setGroupLayout(next),
-    restartAll: () => runGroup?.reloadAll(),
-    stopAll: () => runGroup?.stopAll(),
+    setFilter: (next) => setGroupFilter(next),
+    restartAll: () => runGroup?.reloadShown(shownFilter()),
+    stopAll: () => runGroup?.stopShown(shownFilter()),
+    clearAll: () => clearShownOutput(),
     restartStep: (stepKey) => runGroup?.reloadStep(stepKey),
     startStep: (stepKey) => runGroup?.startStep(stepKey),
     stopStep: (stepKey) => runGroup?.stopStep(stepKey),
@@ -471,6 +476,7 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
   let grouped = readGrouped()
   let groupShown = false
   const groupMemory = new GroupViewMemory()
+  const filterMemory = new GroupFilterMemory()
   /** Each Run scope's One log — bounded rings, fed from the output stream. */
   const launchpadLogs = new Map<string, LaunchpadLog>()
 
@@ -652,7 +658,7 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
         return {
           id: entry.id,
           label: face.label,
-          dots: face.tones.map((tone) => RUN_TONE_COLOR[tone]),
+          dots: face.dots.map((tone) => RUN_TONE_COLOR[tone]),
           caret: LAUNCHPAD_TAB_STRINGS.caretTitle,
           closable: false,
           renamable: false,
@@ -1055,8 +1061,10 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
     if (group === null) {
       launchpad.hide()
     } else {
-      const view = groupMemory.get(group.scopeKey, group.steps)
-      for (const id of launchpad.render({ scopeKey: group.scopeKey, steps: group.steps, view })) placed.add(id)
+      const filter = filterMemory.get(group.scopeKey, group.steps)
+      const steps = filterSteps(group.steps, filter.filter)
+      const view = groupMemory.get(group.scopeKey, steps)
+      for (const id of launchpad.render({ scopeKey: group.scopeKey, steps, view, filter })) placed.add(id)
     }
     const paneIds =
       group !== null
@@ -1144,6 +1152,31 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
     })
   }
 
+  /**
+   * A Start Docker press asked for the Run tab before it exists (its services
+   * have no terminals yet): it is shown on the first change that brings it,
+   * within a short while — never later, when the person has moved on.
+   */
+  let revealGroupUntil = 0
+  const REVEAL_GROUP_WINDOW_MS = 30_000
+  function revealPendingGroup(): void {
+    if (revealGroupUntil === 0) return
+    if (Date.now() > revealGroupUntil) {
+      revealGroupUntil = 0
+      return
+    }
+    if (currentGroup() === null) return
+    revealGroupUntil = 0
+    showGroup(false)
+  }
+  function revealRun(): void {
+    // Only when hidden: the same event on a visible panel opens a new shell.
+    if (!panel.isConnected) document.dispatchEvent(new CustomEvent('flow:show-terminal'))
+    problems.showTerminalView()
+    revealGroupUntil = Date.now() + REVEAL_GROUP_WINDOW_MS
+    revealPendingGroup()
+  }
+
   /** Put the group tab on screen, on the view it was left on. */
   function showGroup(focus: boolean): void {
     if (currentGroup() === null) return
@@ -1165,6 +1198,28 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
     const group = currentGroup()
     if (group === null) return
     groupMemory.setLayout(group.scopeKey, next)
+    renderPanes()
+  }
+
+  /** What the group's output shows now: every step, only the commands, or only Docker. */
+  function shownFilter(): GroupFilter {
+    const group = currentGroup()
+    return group === null ? 'both' : filterMemory.get(group.scopeKey, group.steps).filter
+  }
+
+  /** A step a person asked for is shown even when the filter hides its kind. */
+  function revealInFilter(group: GroupTabEntry, stepKey: string): void {
+    const step = group.steps.find((item) => item.key === stepKey)
+    if (step === undefined) return
+    const { filter } = filterMemory.get(group.scopeKey, group.steps)
+    if (filterSteps([step], filter).length === 0) filterMemory.pick(group.scopeKey, 'both')
+  }
+
+  /** Commands, Docker or both — kept for this group while the app runs. */
+  function setGroupFilter(next: GroupFilter): void {
+    const group = currentGroup()
+    if (group === null) return
+    filterMemory.pick(group.scopeKey, next)
     renderPanes()
   }
 
@@ -1202,6 +1257,21 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
     }
     renderPanes()
     renderTabs()
+  }
+
+  /** Clear all: every shown step's pane and its One log lines. Nothing is stopped. */
+  function clearShownOutput(): void {
+    const group = currentGroup()
+    if (group === null) return
+    const steps = filterSteps(group.steps, shownFilter())
+    for (const step of steps) {
+      if (step.terminalId === null) continue
+      const tab = tabs.get(step.terminalId)
+      if (tab === undefined) continue
+      if (tab.term !== null) tab.term.clear()
+      else tab.pending = new PendingBuffer()
+    }
+    logOf(group.scopeKey).clear(steps.map((step) => step.key))
   }
 
   /** A step's output also feeds its group's One log (bounded; drawn only while shown). */
@@ -1268,7 +1338,10 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
     const owner = groupOwnerOf(terminalId)
     if (owner !== null) {
       groupShown = true
-      if (options.focus === true) groupMemory.select(owner.group.scopeKey, { step: owner.stepKey })
+      if (options.focus === true) {
+        revealInFilter(owner.group, owner.stepKey)
+        groupMemory.select(owner.group.scopeKey, { step: owner.stepKey })
+      }
       renderPanes()
       renderTabs()
       if (options.focus === true && activeId === terminalId) focusGroupStep()
@@ -1781,6 +1854,7 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
     dock: hosts,
     isOnScreen: () => panel.isConnected,
     onChange: () => {
+      revealPendingGroup()
       // The group's state moved: its tab's dots, and — while it is on screen —
       // its sub-bar and panes.
       if (groupShown || grouped) renderPanes()
@@ -1795,6 +1869,7 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
       }
     },
     terminals: () => runMenuTerminalSection(),
+    revealRun: () => revealRun(),
     // A project row opens there at once; the plain row is the old + exactly
     // (it waits for an arriving conversation, and asks under several roots).
     openTerminal: (rootPath) => {

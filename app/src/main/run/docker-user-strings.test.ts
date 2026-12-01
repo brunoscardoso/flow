@@ -13,7 +13,7 @@ import { DOCKER_UNAVAILABLE, type DockerRunner } from './docker-runner'
 import { KEPT_DATA_SENTENCE } from './kept-data'
 import { GUARD_REFUSAL } from './migration-guard'
 import { THREAD_DATA_SENTENCE } from './thread-data'
-import { DOCKER_SENTENCE, portClashSentence } from './thread-docker'
+import { buildFailedSentence, DOCKER_SENTENCE, portClashSentence } from './thread-docker'
 
 /** What may never appear in a sentence a person reads. */
 const FORBIDDEN: Array<[string, RegExp]> = [
@@ -99,6 +99,7 @@ describe('the Docker data feature’s words on screen', () => {
 
   it('every built sentence: the port clash, the store’s refusals, the delete notice, the panel confirm, the group notices', async () => {
     expectPlain('portClashSentence', portClashSentence('shop', 'billing', 5432))
+    expectPlain('buildFailedSentence', buildFailedSentence('worker'))
     // The Run menu's Docker section before a switch: a known title, and none.
     expectPlain('switchSentence', switchSentence('Invoice export'))
     expectPlain('switchSentence.unknown', switchSentence(null))

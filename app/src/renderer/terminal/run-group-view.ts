@@ -35,6 +35,7 @@ import {
   type RunDockerElsewhere,
   type RunGroupState,
   type RunScope,
+  type RunStepKind,
   type RunSuggestion,
   type RunView,
 } from '../../shared/run-setup'
@@ -52,6 +53,9 @@ import {
   type RunMenuTabId,
   moveMenuFocus,
   onceAsk,
+  codeAskCopy,
+  pendingCodeChoices,
+  type PendingCodeChoice,
   pendingTabAction,
   pillFace,
   DOCKER_STRINGS,
@@ -90,6 +94,8 @@ export interface RunGroupDeps {
   openTerminal(rootPath: string | null): void
   /** Split the focused terminal, in its own project. */
   splitTerminal(): void
+  /** Put the terminal panel and the Run tab on screen — now, or as soon as the tab exists. */
+  revealRun(): void
 }
 
 /** The keys that open a new terminal straight away, shown beside the section's heading. */
@@ -234,6 +240,20 @@ export class RunGroupView {
     this.#act((run, scope) => run.reload({ scope }))
   }
 
+  /**
+   * Restart, or start when they are stopped, what the output's filter shows:
+   * every step, only the commands, or only the Docker services.
+   */
+  reloadShown(filter: RunStepKind | 'both'): void {
+    if (filter === 'commands') this.#act((run, scope) => run.reload({ scope, kind: 'commands' }))
+    else this.#withCodeChoices(() => this.#act((run, scope) => run.reload(filter === 'both' ? { scope } : { scope, kind: 'docker' })))
+  }
+
+  /** End what the output's filter shows; the rest keeps running. */
+  stopShown(filter: RunStepKind | 'both'): void {
+    this.#act((run, scope) => run.stop(filter === 'both' ? { scope } : { scope, kind: filter }))
+  }
+
   /** End every step — the Launchpad menu's Stop all. */
   stopAll(): void {
     this.#act((run, scope) => run.stop({ scope }))
@@ -365,9 +385,125 @@ export class RunGroupView {
   }
 
   /** Start Docker / Switch to this thread: the thread's Docker services alone, through the switch. */
+  /** Rebuild: stop the services, build every image again with a fresh base image, start them. */
+  #rebuildDocker(): void {
+    this.#compose.close()
+    this.#withCodeChoices(() => {
+      this.#deps.revealRun()
+      this.#act((run, scope) => run.startDocker({ scope, rebuild: true }))
+    })
+  }
+
   #startDocker(): void {
     this.#compose.close()
-    this.#act((run, scope) => run.startDocker({ scope }))
+    // The person sees the services start: the panel and the Run tab come on screen.
+    this.#withCodeChoices(() => {
+      this.#deps.revealRun()
+      this.#act((run, scope) => run.startDocker({ scope }))
+    })
+  }
+
+  /**
+   * Before everything starts in Docker: a service that runs another project
+   * of this thread asks, once, whether it runs this thread's copy. Each
+   * answer is kept by main; `then` runs once every question is answered.
+   * Closing the question starts nothing.
+   */
+  #withCodeChoices(then: () => void): void {
+    const pending = pendingCodeChoices(this.#view)
+    const run = this.#deps.api.run
+    const scope = this.#scope
+    if (pending.length === 0 || run?.dockerCodeChoice === undefined || scope === null) {
+      then()
+      return
+    }
+    const ask = (index: number): void => {
+      const current = pending[index]
+      if (current === undefined) {
+        then()
+        return
+      }
+      this.#askCode(current, (choice) => {
+        run
+          .dockerCodeChoice({ scope, projectRoot: current.projectRoot, sourceRoot: current.sourceRoot, choice })
+          .then((answer) => {
+            if (!answer.ok) {
+              this.#notifyError(answer.detail ?? RUN_STRINGS.failedToAct)
+              return
+            }
+            ask(index + 1)
+          })
+          .catch(() => this.#notifyError(RUN_STRINGS.failedToAct))
+      })
+    }
+    ask(0)
+  }
+
+  #notifyError(body: string): void {
+    const scope = this.#scope
+    if (scope === null) return
+    document.dispatchEvent(
+      new CustomEvent('flow:notify', {
+        detail: { kind: 'state-change', rootId: scope.rootPath, title: DOCKER_STRINGS.heading, body, timestamp: new Date().toISOString(), level: 'error' },
+      }),
+    )
+  }
+
+  /** The one-time question, in the Run's own ask box. `answer` runs only on a press of either button. */
+  #askCode(pending: PendingCodeChoice, answer: (choice: 'use' | 'skip') => void): void {
+    const copy = codeAskCopy(pending)
+    const overlay = document.createElement('div')
+    overlay.className = 'fl-run-ask-overlay'
+    const box = document.createElement('div')
+    box.className = 'fl-run-ask'
+    box.setAttribute('role', 'alertdialog')
+    box.setAttribute('aria-modal', 'true')
+    const title = document.createElement('div')
+    title.className = 'fl-run-ask-title'
+    title.id = `fl-run-ask-title-${Date.now()}`
+    title.textContent = copy.title
+    box.setAttribute('aria-labelledby', title.id)
+    const body = document.createElement('p')
+    body.className = 'fl-run-ask-where'
+    body.textContent = copy.body
+    const actions = document.createElement('div')
+    actions.className = 'fl-run-ask-actions'
+    const finish = (choice: 'use' | 'skip' | null): void => {
+      document.removeEventListener('keydown', onKey, true)
+      overlay.remove()
+      if (choice !== null) answer(choice)
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Tab') {
+        // Keep the keyboard inside the question: two buttons, round and round.
+        event.preventDefault()
+        ;(document.activeElement === use ? skip : use).focus()
+        return
+      }
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      finish(null)
+    }
+    const skip = document.createElement('button')
+    skip.type = 'button'
+    skip.className = 'fl-run-btn'
+    skip.textContent = copy.skip
+    skip.addEventListener('click', () => finish('skip'))
+    const use = document.createElement('button')
+    use.type = 'button'
+    use.className = 'fl-run-btn primary'
+    use.textContent = copy.use
+    use.addEventListener('click', () => finish('use'))
+    actions.append(skip, use)
+    box.append(title, body, actions)
+    overlay.appendChild(box)
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) finish(null)
+    })
+    document.addEventListener('keydown', onKey, true)
+    document.body.appendChild(overlay)
+    use.focus()
   }
 
   /** Open the Manage containers panel for the thread on screen. */
@@ -408,6 +544,21 @@ export class RunGroupView {
     for (const stepKey of keys) {
       if (intent === 'reload') this.#act((run, scope) => run.reload({ scope, stepKey }))
       else this.#act((run, scope) => run.stop({ scope, stepKey }))
+    }
+  }
+
+  /** A tick in the Run menu: keep it, then read the Run again so the menu and Run all agree. */
+  async #pickStep(stepKey: string, on: boolean): Promise<void> {
+    const run = this.#deps.api.run
+    const scope = this.#scope
+    if (run?.pickStep === undefined || scope === null) return
+    try {
+      const answer = await run.pickStep({ scope, stepKey, on })
+      if (!answer.ok) this.#notifyError(answer.detail ?? RUN_STRINGS.failedToAct)
+      const view = await run.get({ scope })
+      if (this.#scope === scope) this.#setView(view)
+    } catch {
+      this.#notifyError(RUN_STRINGS.failedToAct)
     }
   }
 
@@ -728,7 +879,7 @@ export class RunGroupView {
     const actOn = (entry: LaunchpadMenuEntry) => (): void => {
       close()
       if (entry.kind === 'once') this.#pressOnce(entry.key)
-      else if (entry.kind === 'run-all') this.#act((api, scope) => api.start({ scope }))
+      else if (entry.kind === 'run-all') this.#withCodeChoices(() => this.#act((api, scope) => api.start({ scope })))
       else if (entry.kind === 'reload-all') this.#act((api, scope) => api.reload({ scope }))
       else if (entry.kind === 'stop-all') this.#act((api, scope) => api.stop({ scope }))
       else this.#openSetup({ addOnce: entry.kind === 'add' })
@@ -847,10 +998,39 @@ export class RunGroupView {
       element.appendChild(foot)
     }
 
-    // ONE STEP AS A ROW: dot, name, and its port or status. Pressing it shows
+    // ONE STEP AS A ROW: name, its port or status, then its dot. Pressing it shows
     // its tab (or starts it when it has none).
-    const stepRowNode = (step: RunMenuStepRow): HTMLButtonElement => {
-      const node = row('step', 'fl-run-menu-item small step', () => {
+    const stepRowNode = (step: RunMenuStepRow): HTMLElement => {
+      const node = stepButtonNode(step)
+      if (step.pick === undefined) return node
+      // The tick beside the row: whether Run all starts this step. A real
+      // checkbox, outside the row's button, so each is its own control.
+      const line = document.createElement('div')
+      line.className = 'fl-run-menu-pickrow'
+      const box = document.createElement('input')
+      box.type = 'checkbox'
+      box.className = 'fl-run-menu-pick'
+      box.checked = step.pick.on
+      box.disabled = step.pick.disabled
+      box.title = step.pick.title
+      box.setAttribute('aria-label', `${step.name}: ${step.pick.title}`)
+      box.addEventListener('click', (event) => event.stopPropagation())
+      box.addEventListener('change', () => {
+        box.disabled = true
+        void this.#pickStep(step.key, box.checked).then(() => {
+          if (this.#menu?.element !== element || filter !== null) return
+          const at = focus
+          drawMain()
+          if (at >= 0 && buttons.length > 0) focusAt(Math.min(at, buttons.length - 1))
+        })
+      })
+      line.append(box, node)
+      return line
+    }
+    const stepButtonNode = (step: RunMenuStepRow): HTMLButtonElement => {
+      // A dimmed row does not run here: its job runs in Docker, or the
+      // service does not start. Its hover says why; pressing it does nothing.
+      const node = row('step', step.dim === true ? 'fl-run-menu-item small step dim' : 'fl-run-menu-item small step', step.dim === true ? null : () => {
         close()
         this.#pressStepRow(step)
       })
@@ -864,7 +1044,7 @@ export class RunGroupView {
       const note = document.createElement('span')
       note.className = 'fl-run-menu-note'
       note.textContent = step.note
-      node.append(dot, name, note)
+      node.append(name, note, dot)
       return node
     }
 
@@ -936,6 +1116,8 @@ export class RunGroupView {
           line.textContent = group.sentence
           target.appendChild(line)
         }
+        for (const service of group.services) target.appendChild(stepRowNode(service))
+        for (const service of group.skipped) target.appendChild(stepRowNode(service))
         const primary = group.primary
         const start = row('start-docker', 'fl-run-menu-item small fl-run-docker-primary', () => {
           close()
@@ -978,11 +1160,13 @@ export class RunGroupView {
       }
       tools.append(
         tool('refresh', DOCKER_STRINGS.reloadAllTitle, group.canReload, () => this.#eachDockerStep('reload')),
+        tool('layers', DOCKER_STRINGS.rebuildTitle, true, () => this.#rebuildDocker()),
         tool('square', DOCKER_STRINGS.stopAllTitle, group.canStop, () => this.#eachDockerStep('stop')),
       )
       head.append(label, tools)
       target.appendChild(head)
       for (const service of group.services) target.appendChild(stepRowNode(service))
+      for (const service of group.skipped) target.appendChild(stepRowNode(service))
       for (const data of group.data) {
         const node = row('docker-data', 'fl-run-menu-item small step data', data.terminalId === null ? null : () => {
           close()
@@ -997,7 +1181,7 @@ export class RunGroupView {
         const note = document.createElement('span')
         note.className = 'fl-run-menu-note'
         note.textContent = data.note
-        node.append(dot, name, note)
+        node.append(name, note, dot)
         target.appendChild(node)
       }
       for (const notice of group.notices) target.appendChild(noticeNode(notice))
@@ -1390,6 +1574,10 @@ function injectRunStyles(): void {
     .fl-run-menu-item:hover:not(.disabled), .fl-run-menu-item:focus-visible { background: var(--fl-color-accent-muted); outline: none; }
     .fl-run-menu-item.disabled { opacity: 0.5; cursor: default; }
     .fl-run-menu-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+    .fl-run-menu-pickrow { display: flex; align-items: center; min-width: 0; }
+    .fl-run-menu-pickrow > .fl-run-menu-item { flex: 1; min-width: 0; padding-left: 4px; }
+    .fl-run-menu-pick { flex: none; width: 13px; height: 13px; margin: 0 0 0 10px; accent-color: var(--fl-color-accent); cursor: pointer; }
+    .fl-run-menu-pick:disabled { cursor: default; opacity: 0.6; }
     .fl-run-menu-grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .fl-run-menu-note { flex: none; color: var(--fl-color-text-secondary); font-size: var(--fl-text-caption-size); }
     .fl-run-menu-item.more { color: var(--fl-color-accent); }
@@ -1470,6 +1658,8 @@ function injectRunStyles(): void {
     }
     .fl-run-notice .fl-run-btn:focus-visible { outline: 2px solid var(--fl-color-focus-ring); outline-offset: 2px; }
 
+    .fl-run-menu-item.dim { color: var(--fl-color-text-secondary); cursor: default; }
+    .fl-run-menu-item.dim .fl-run-menu-note { color: var(--fl-color-text-tertiary, var(--fl-color-text-secondary)); }
     .fl-run-ask-overlay {
       position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center;
       background: rgba(0, 0, 0, 0.35);

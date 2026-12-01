@@ -140,7 +140,7 @@ describe('the panel’s layout: heading, state pill, and the services Flow leave
     expect(composePanelFace(null, data({ live: false })).pill).toEqual({ label: 'Not running', tone: 'off' })
   })
 
-  it('folds the services run as written into one line, grouped by reason', () => {
+  it('folds the services that do not start into one line, grouped by reason', () => {
     const profile = 'This service only starts with a chosen profile, so Flow leaves it as written.'
     const settings = "Flow couldn't read this service's settings, so it runs as written, without data of its own."
     const face = composePanelFace('x', data({
@@ -150,7 +150,7 @@ describe('the panel’s layout: heading, state pill, and the services Flow leave
         { service: 'worker', reason: profile },
       ],
     }))
-    expect(face.leftAlone?.summary).toBe('3 more services run as written, without data of their own')
+    expect(face.leftAlone?.summary).toBe("3 more services don't start in Docker for this thread")
     expect(face.leftAlone?.groups).toEqual([
       { reason: profile, services: ['scheduler', 'worker'] },
       { reason: settings, services: ['core'] },
@@ -159,7 +159,7 @@ describe('the panel’s layout: heading, state pill, and the services Flow leave
   })
 
   it('says one service in the singular, and never counts a service twice', () => {
-    expect(leftAloneSummary(1)).toBe('1 more service runs as written, without data of its own')
+    expect(leftAloneSummary(1)).toBe("1 more service doesn't start in Docker for this thread")
     expect(groupLeftAlone([{ service: 'a', reason: 'r' }, { service: 'a', reason: 'r' }])).toEqual([{ reason: 'r', services: ['a'] }])
   })
 })

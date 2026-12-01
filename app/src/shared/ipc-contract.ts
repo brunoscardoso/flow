@@ -39,8 +39,12 @@ import type {
   RunSaveAnswer,
   RunSaveChange,
   RunScope,
+  RunStepKind,
   RunScopeSummary,
   RunScriptProposal,
+  RunDevSetup,
+  RunDevSetupCheck,
+  RunDevSetupProposal,
   RunSuggestion,
   RunView,
 } from './run-setup'
@@ -6112,9 +6116,10 @@ export interface IpcInvokeMap {
   /** Run: start every step in order. */
   'run:start': { request: { scope: RunScope }; response: RunGroupState }
   /** Reload all (no `stepKey`) or one step; `force` starts a step even though its port is in use. */
-  'run:reload': { request: { scope: RunScope; stepKey?: string; force?: boolean }; response: RunGroupState }
-  /** Stop all (no `stepKey`) or one step: end the process(es); the tabs stay, showing stopped. */
-  'run:stop': { request: { scope: RunScope; stepKey?: string }; response: RunGroupState }
+  /** `kind` (never with `stepKey`): restart, or start, only the commands or only the Docker services. */
+  'run:reload': { request: { scope: RunScope; stepKey?: string; force?: boolean; kind?: RunStepKind }; response: RunGroupState }
+  /** Stop all (no `stepKey`) or one step: end the process(es); the tabs stay, showing stopped. `kind`: only the commands or only Docker. */
+  'run:stop': { request: { scope: RunScope; stepKey?: string; kind?: RunStepKind }; response: RunGroupState }
   // Run one one-time action of the scope's Launchpad, once, in its own tab.
   // Never started by `run:start`; a press while it runs starts nothing.
   'run:once': { request: { scope: RunScope; stepKey: string }; response: RunGroupState }
@@ -6125,9 +6130,27 @@ export interface IpcInvokeMap {
    * alone, through the switch (stop the live conversation, recreate, start,
    * guarded data steps). Local steps are left as they are.
    */
-  'run:startDocker': { request: { scope: RunScope }; response: RunGroupState }
+  /** `rebuild`: stop what runs, build every image again with a fresh base image, then start. */
+  'run:startDocker': { request: { scope: RunScope; rebuild?: boolean }; response: RunGroupState }
   /** Whose Docker data runs instead of this conversation's — read when the Run menu opens. Null for none (or no conversation). */
   'run:dockerElsewhere': { request: { scope: RunScope }; response: RunDockerElsewhere | null }
+  /**
+   * A person's answer, once per conversation: a Docker service that runs
+   * another project of the conversation runs the conversation's copy of it
+   * ('use'), or does not start because that project runs on this computer ('skip').
+   */
+  'run:dockerCodeChoice': {
+    request: { scope: RunScope; projectRoot: string; sourceRoot: string; choice: 'use' | 'skip' }
+    response: { ok: boolean; detail?: string }
+  }
+  /**
+   * A tick in the Run menu: `on: false` leaves the step out of Run all and
+   * Start Docker, kept on this computer for its project; `on: true` puts it back.
+   */
+  'run:pickStep': {
+    request: { scope: RunScope; stepKey: string; on: boolean }
+    response: { ok: boolean; detail?: string }
+  }
   /** Open Docker (the Docker group could not start because it is not running). */
   'run:openDocker': { request: Record<string, never>; response: RunOpenDockerAnswer }
   /** A conversation's Docker data for the Manage containers panel — read only while it is open. Null when it keeps none. */
@@ -6138,6 +6161,12 @@ export interface IpcInvokeMap {
   'run:emptyThreadData': { request: { threadId: string; confirmed?: boolean }; response: RunThreadDataAnswer }
   /** The conversations whose Docker data is live now — read only while the thread list is on screen. */
   'run:liveThreads': { request: Record<string, never>; response: string[] }
+  /** A project's Docker dev setup, for its settings page. */
+  'run:devSetup': { request: { rootPath: string }; response: RunDevSetup }
+  /** Save a project's Docker dev setup; empty text removes it. */
+  'run:saveDevSetup': { request: { rootPath: string; text: string }; response: { ok: boolean; detail?: string } }
+  /** Ask Docker to read the project's Compose file with this dev setup — nothing is saved. */
+  'run:checkDevSetup': { request: { rootPath: string; text: string }; response: RunDevSetupCheck }
   /** Docker data kept from deleted conversations — read only while the Storage page is open. */
   'run:keptData': { request: Record<string, never>; response: RunKeptData }
   /** Delete one deleted conversation's kept data in one project. Runs nothing unless `confirmed` is true, and refuses a conversation that still exists. */
@@ -7939,6 +7968,7 @@ export interface IpcEventMap {
   /** The agent wrote a script for one one-time action of a conversation's
    *  Launchpad — the editor shows it unsaved; nothing is saved or run. */
   'run:scriptProposal': RunScriptProposal
+  'run:devSetupProposal': RunDevSetupProposal
   /** Connectors changed — a write, a chat's on/off, a retry. Refetch `connectors:list`. */
   'connectors:changed': ConnectorChangeEvent
   'git:changed': { rootId: string }
@@ -8224,11 +8254,16 @@ export const IPC_INVOKE_CHANNELS = [
   'run:states',
   'run:startDocker',
   'run:dockerElsewhere',
+  'run:dockerCodeChoice',
+  'run:pickStep',
   'run:openDocker',
   'run:threadData',
   'run:restartThreadDocker',
   'run:emptyThreadData',
   'run:liveThreads',
+  'run:devSetup',
+  'run:saveDevSetup',
+  'run:checkDevSetup',
   'run:keptData',
   'run:deleteKeptData',
   'connectors:list',
@@ -8522,6 +8557,7 @@ export const IPC_EVENT_CHANNELS = [
   'terminal:problemsChanged',
   'run:updated',
   'run:scriptProposal',
+  'run:devSetupProposal',
   'connectors:changed',
   'git:changed',
   'threads:changeReviewUpdated',
@@ -8765,16 +8801,22 @@ export interface FlowRunApi {
   states(): Promise<IpcResponse<'run:states'>>
   startDocker(request: IpcRequest<'run:startDocker'>): Promise<IpcResponse<'run:startDocker'>>
   dockerElsewhere(request: IpcRequest<'run:dockerElsewhere'>): Promise<IpcResponse<'run:dockerElsewhere'>>
+  dockerCodeChoice(request: IpcRequest<'run:dockerCodeChoice'>): Promise<IpcResponse<'run:dockerCodeChoice'>>
+  pickStep(request: IpcRequest<'run:pickStep'>): Promise<IpcResponse<'run:pickStep'>>
   openDocker(): Promise<IpcResponse<'run:openDocker'>>
   threadData(request: IpcRequest<'run:threadData'>): Promise<IpcResponse<'run:threadData'>>
   restartThreadDocker(request: IpcRequest<'run:restartThreadDocker'>): Promise<IpcResponse<'run:restartThreadDocker'>>
   emptyThreadData(request: IpcRequest<'run:emptyThreadData'>): Promise<IpcResponse<'run:emptyThreadData'>>
   liveThreads(): Promise<IpcResponse<'run:liveThreads'>>
+  devSetup(request: IpcRequest<'run:devSetup'>): Promise<IpcResponse<'run:devSetup'>>
+  saveDevSetup(request: IpcRequest<'run:saveDevSetup'>): Promise<IpcResponse<'run:saveDevSetup'>>
+  checkDevSetup(request: IpcRequest<'run:checkDevSetup'>): Promise<IpcResponse<'run:checkDevSetup'>>
   keptData(): Promise<IpcResponse<'run:keptData'>>
   deleteKeptData(request: IpcRequest<'run:deleteKeptData'>): Promise<IpcResponse<'run:deleteKeptData'>>
   onUpdated(listener: (state: IpcEventPayload<'run:updated'>) => void): Unsubscribe
   /** A script the agent wrote for a one-time action, for one conversation. */
   onScriptProposal(listener: (proposal: IpcEventPayload<'run:scriptProposal'>) => void): Unsubscribe
+  onDevSetupProposal(listener: (proposal: IpcEventPayload<'run:devSetupProposal'>) => void): Unsubscribe
 }
 
 export interface FlowConnectorsApi {

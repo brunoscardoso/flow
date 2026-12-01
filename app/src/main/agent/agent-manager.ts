@@ -49,6 +49,7 @@ import {
   FLOW_MCP_SERVER_NAME,
   flowToolName,
   LAUNCHPAD_SET_SCRIPT_TOOL_NAME,
+  DOCKER_DEV_SETUP_TOOL_NAME,
   RUN_OUTPUT_TOOL_NAME,
   RUN_RELOAD_TOOL_NAME,
   SUBTASK_TOOL_NAME,
@@ -2151,7 +2152,9 @@ export class AgentManager extends EventEmitter {
           : []),
         // The Launchpad script tool only puts a script into the editor; the
         // person saves (or not), so it never asks.
-        ...(this.options.launchpadTools !== undefined ? [flowToolName(LAUNCHPAD_SET_SCRIPT_TOOL_NAME)] : []),
+        ...(this.options.launchpadTools !== undefined
+          ? [flowToolName(LAUNCHPAD_SET_SCRIPT_TOOL_NAME), flowToolName(DOCKER_DEV_SETUP_TOOL_NAME)]
+          : []),
       ],
       // Saved allow/deny rules stay keyed to the PROJECT, not the worktree:
       // a rule remembered against a checkout that is pruned at merge time

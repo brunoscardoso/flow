@@ -7,6 +7,7 @@ import { describeCompose } from './compose-describe'
 import { LABEL_PROJECT, LABEL_THREAD, projectDataSlug, threadComposeOverride } from './compose-thread'
 import type { DockerRunner, DockerRunResult } from './docker-runner'
 import { GUARD_REFUSAL } from './migration-guard'
+import { imageKeyOf } from './image-cache'
 import {
   commandLine,
   composeCreateArgs,
@@ -16,8 +17,20 @@ import {
   DATA_RUNNING_CHECKS,
   DOCKER_SENTENCE,
   createThreadDockerSource,
+  createFailureDetail,
+  buildFailedSentence,
+  composeBaseArgs,
+  dependentsIn,
+  buildableIn,
+  containerReady,
+  startsBeforeBuilds,
+  needsFailedSentence,
+  commandCore,
+  coverLocalSteps,
   dockerStepsFor,
   foldHandMadeSteps,
+  serviceCommandsFrom,
+  serviceRunningItself,
   handMadeComposeServices,
   parseEnvFile,
   portClashSentence,
@@ -64,7 +77,7 @@ const NO_APP = [
 ].join('\n')
 
 function target(overridePath = `/data/compose-overrides/shop/${THREAD.slice(0, 8)}.yml`): ComposeTarget {
-  return { projectName: 'shop', checkout: CHECKOUT, composeFile: `${CHECKOUT}/compose.yaml`, projectOverride: null, overridePath }
+  return { projectName: 'shop', checkout: CHECKOUT, composeFile: `${CHECKOUT}/compose.yaml`, projectOverride: null, overridePath, profiles: [] }
 }
 
 function groupPlan(text: string, options: { root?: string; name?: string; threadId?: string; checkout?: string } = {}): DockerGroupPlan {
@@ -81,6 +94,7 @@ function groupPlan(text: string, options: { root?: string; name?: string; thread
       dataServices: [...plan.dataServices],
       volumes: plan.volumes.map((v) => v.name),
       unreadable: [],
+      codeChoices: [],
       folded: [],
       notes: [],
     },
@@ -304,14 +318,161 @@ describe('the source the store asks', () => {
       projectName: 'shop',
       checkout: CHECKOUT,
       composeFile: `${CHECKOUT}/compose.yaml`,
+      devSetup: null,
       projectOverride: null,
       overridePath: `/data/o/shop/${THREAD}.yml`,
+      profiles: [],
     })
+  })
+
+  // A backend file that runs its own services, a web app mounted from a
+  // folder named after the app, and a lab whose code folder is missing.
+  const EVERYTHING = [
+    'services:',
+    '  db:',
+    '    image: postgres:16',
+    '    volumes:',
+    '      - pgdata:/var/lib/postgresql/data',
+    '  core:',
+    '    build: .',
+    '    profiles: [backend, full]',
+    '    ports:',
+    '      - "8000:8000"',
+    '  web:',
+    '    image: node:22',
+    '    profiles: [frontend, full]',
+    '    volumes:',
+    '      - ./modules/storefront:/app',
+    '    ports:',
+    '      - "3000:3000"',
+    '  lab:',
+    '    build: .',
+    '    profiles: [lab, full]',
+    '    volumes:',
+    '      - ./modules/lab/src:/app/src',
+    'volumes:',
+    '  pgdata:',
+  ].join('\n')
+  const STOREFRONT = { root: '/repos/storefront', name: 'storefront', cwd: '/repos/.storefront-threads/blue' }
+
+  const everything = (choice: 'use' | 'skip' | null, entries: Record<string, string[]> = {}) => {
+    const asked: string[][] = []
+    const source = createThreadDockerSource({
+      fs: fs({ [`${CHECKOUT}/compose.yaml`]: EVERYTHING, [`${CHECKOUT}/modules/lab/src`]: '', [`${CHECKOUT}/modules/storefront`]: '' }),
+      entries: async (path) => entries[path] ?? null,
+      choices: {
+        read: async (threadId, projectRoot, sourceRoot) => {
+          asked.push([threadId, projectRoot, sourceRoot])
+          return choice
+        },
+      },
+      overrides: { pathFor: (slug, id) => `/data/o/${slug}/${id}.yml` },
+      slugOf: () => 'shop',
+    })
+    return { source, asked }
+  }
+
+  it('starts the services behind a profile, and names their profiles on every call', async () => {
+    const { source } = everything('use', { [`${CHECKOUT}/modules/lab/src`]: ['main.py'] })
+    const entry = await source.groupFor({ root: ROOT, name: 'shop', cwd: CHECKOUT }, THREAD, [STOREFRONT])
+    expect(entry?.group.services).toEqual(['db', 'core', 'web', 'lab'])
+    expect(entry?.target.profiles).toEqual(['backend', 'full', 'frontend', 'lab'])
+    expect(composeCreateArgs(entry!.target, entry!.group.services).join(' ')).toContain(
+      '--profile backend --profile full --profile frontend --profile lab up --no-start',
+    )
+  })
+
+  it('skips a service whose code folder is empty in this checkout, and says why', async () => {
+    // Positive control: with something in the folder, the lab starts (test above).
+    const { source } = everything('use', { [`${CHECKOUT}/modules/lab/src`]: [] })
+    const entry = await source.groupFor({ root: ROOT, name: 'shop', cwd: CHECKOUT }, THREAD, [STOREFRONT])
+    expect(entry?.group.services).toEqual(['db', 'core', 'web'])
+    expect(entry?.group.unreadable).toEqual([{ service: 'lab', reason: DOCKER_SENTENCE.codeMissing, kind: 'no-code' }])
+    expect(entry?.target.profiles).not.toContain('lab')
+  })
+
+  it("runs this conversation's copy of another project once a person said so", async () => {
+    const { source, asked } = everything('use', { [`${CHECKOUT}/modules/lab/src`]: ['main.py'] })
+    const entry = await source.groupFor({ root: ROOT, name: 'shop', cwd: CHECKOUT }, THREAD, [STOREFRONT])
+    expect(asked).toEqual([[THREAD, ROOT, STOREFRONT.root]])
+    expect(entry?.group.codeChoices).toEqual([{ service: 'web', sourceRoot: STOREFRONT.root, sourceName: 'storefront', choice: 'use' }])
+    expect(entry?.plan.override.services['web']?.volumes).toEqual([{ type: 'bind', source: STOREFRONT.cwd, target: '/app' }])
+  })
+
+  it('does not start that service until someone answers, or when they chose to run the project on this computer', async () => {
+    const open = await everything(null).source.groupFor({ root: ROOT, name: 'shop', cwd: CHECKOUT }, THREAD, [STOREFRONT])
+    expect(open?.group.services).not.toContain('web')
+    expect(open?.group.unreadable).toContainEqual({ service: 'web', reason: DOCKER_SENTENCE.awaitingChoice, kind: 'awaiting' })
+    expect(open?.group.codeChoices[0]?.choice).toBeNull()
+    const local = await everything('skip').source.groupFor({ root: ROOT, name: 'shop', cwd: CHECKOUT }, THREAD, [STOREFRONT])
+    expect(local?.group.services).not.toContain('web')
+    expect(local?.group.unreadable.find((entry) => entry.service === 'web')).toMatchObject({ kind: 'local' })
+    expect(local?.plan.override.services['web']?.volumes).toBeUndefined()
+  })
+
+  it('a project not in the conversation stands for nothing: its folder is code like any other', async () => {
+    const { source, asked } = everything('use', { [`${CHECKOUT}/modules/storefront`]: ['package.json'], [`${CHECKOUT}/modules/lab/src`]: ['main.py'] })
+    const entry = await source.groupFor({ root: ROOT, name: 'shop', cwd: CHECKOUT }, THREAD)
+    expect(asked).toEqual([])
+    expect(entry?.group.codeChoices).toEqual([])
+    expect(entry?.group.services).toContain('web')
   })
 
   it('is nothing without a Compose file in the checkout', async () => {
     const none = createThreadDockerSource({ fs: fs({ [`${ROOT}/compose.yaml`]: WITH_APP }), overrides: { pathFor: () => '/o' } })
     expect(await none.groupFor({ root: ROOT, name: 'shop', cwd: CHECKOUT }, THREAD)).toBeNull()
+  })
+})
+
+// ─── which local steps Docker covers ───────────────────────────────────────
+
+describe('coverLocalSteps — Docker wins', () => {
+  const local = (name: string, port?: number): ResolvedRunStep => ({
+    key: `${ROOT}::${name}`,
+    projectRoot: ROOT,
+    projectName: 'shop',
+    cwd: CHECKOUT,
+    id: name,
+    name,
+    command: `run ${name}`,
+    start: 'now',
+    readyTimeoutMs: 1000,
+    from: { command: 'shared', ready: 'shared' },
+    ...(port !== undefined ? { ready: { kind: 'port' as const, port } } : {}),
+  })
+
+  it('covers a step whose port a started service publishes, or that has a service name', () => {
+    const plans = [groupPlan(WITH_APP)]
+    const [byPort, byName, neither] = coverLocalSteps([local('app-dev', 3000), local('db'), local('docs', 4000)], plans)
+    expect(byPort?.coveredBy).toEqual({ projectRoot: ROOT, service: 'web', port: 3000 })
+    expect(byName?.coveredBy).toEqual({ projectRoot: ROOT, service: 'db', port: null })
+    expect(neither?.coveredBy).toBeUndefined()
+  })
+
+  it('leaves the group\'s own steps alone, and covers nothing without a group', () => {
+    const plans = [groupPlan(WITH_APP)]
+    const [docker] = dockerStepsFor(plans[0]!)
+    expect(coverLocalSteps([docker!], plans)[0]).toBe(docker)
+    expect(coverLocalSteps([local('app-dev', 3000)], [])[0]?.coveredBy).toBeUndefined()
+  })
+})
+
+describe('a service that runs a data command itself', () => {
+  it('reads each command without its launcher', () => {
+    expect(commandCore('uv run alembic upgrade head')).toBe('alembic upgrade head')
+    expect(commandCore('python -m alembic upgrade head')).toBe('alembic upgrade head')
+    expect(commandCore('npx prisma migrate deploy')).toBe('prisma migrate deploy')
+  })
+
+  it('names the started service whose own command already runs it, and only a started one', () => {
+    const commands = serviceCommandsFrom(
+      JSON.stringify({ services: { core: { command: ['sh', '-c', 'python -m alembic upgrade head && python -m app'] }, db: {} } }),
+    )!
+    expect(serviceRunningItself('uv run alembic upgrade head', commands, ['db', 'core'])).toBe('core')
+    expect(serviceRunningItself('uv run alembic upgrade head', commands, ['db'])).toBeNull()
+    expect(serviceRunningItself('make seed', commands, ['db', 'core'])).toBeNull()
+    // One word proves nothing.
+    expect(serviceRunningItself('alembic', commands, ['core'])).toBeNull()
   })
 })
 
@@ -393,7 +554,12 @@ describe('prepare — the switch', () => {
     expect(order.indexOf(stopKey)).toBeLessThan(order.indexOf(labelKey))
     expect(order.indexOf(labelKey)).toBeLessThan(order.indexOf('stop c9'))
     expect(order.indexOf('stop c9')).toBeLessThan(order.indexOf(createKey))
-    const compose = h.calls.filter((c) => c[0] === 'compose' && c[1] !== 'version')
+    const all = h.calls.filter((c) => c[0] === 'compose' && c[1] !== 'version')
+    // Reading this thread's configuration is about this thread's checkout too.
+    const reads = all.filter((c) => c.includes('config'))
+    expect(reads).toHaveLength(1)
+    expect(reads[0]![reads[0]!.indexOf('--project-directory') + 1]).toBe(CHECKOUT)
+    const compose = all.filter((c) => !c.includes('config'))
     expect(compose).toHaveLength(2)
     for (const call of compose) {
       expect(call.slice(1, 3)).toEqual(['-p', 'shop'])
@@ -443,6 +609,120 @@ describe('prepare — the switch', () => {
     const seeds = port({}, { detectDataCommands: async () => ({ migrations: [], seeds: [{ command: 'make seed', source: 'Makefile' }] }) })
     expect((await seeds.thread.dataCommands(mine, true)).items.map((item) => item.kind)).toEqual(['seed'])
     expect((await seeds.thread.dataCommands(mine, false)).items).toEqual([])
+  })
+
+  it('an image that does not build is left out with what needs it, and the rest are created', async () => {
+    const mine = groupPlan(WITH_APP)
+    const both = composeCreateArgs(mine.target, ['web', 'db']).join(' ')
+    const dbOnly = composeCreateArgs(mine.target, ['db']).join(' ')
+    const configKey = [...composeBaseArgs(mine.target), 'config', '--format', 'json'].join(' ')
+    const buildFailure = { ok: false, code: 1, stderr: '#9 1.2 error: Failed to fetch (401 Unauthorized)\ntarget web: failed to solve: exit code 2' }
+    const h = port({
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [both]: buildFailure,
+      [configKey]: { stdout: JSON.stringify({ services: { web: { depends_on: { db: {} } }, db: {} } }) },
+      [dbOnly]: {},
+    })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    // Positive first: the first create was tried with both, then with db alone.
+    const order = h.calls.map((c) => c.join(' '))
+    expect(order.indexOf(both)).toBeLessThan(order.indexOf(dbOnly))
+    expect(result.ok).toBe(true)
+    const outcome = result.ok ? result.projects.get(ROOT) : undefined
+    expect(outcome).toEqual({ ok: true, newVolumes: true, leftOut: { web: expect.any(String) } })
+    const sentence = outcome?.ok === true ? outcome.leftOut?.['web'] ?? '' : ''
+    expect(sentence.startsWith(buildFailedSentence('web', 'others-start'))).toBe(true)
+    expect(sentence).toContain(DOCKER_SENTENCE.buildLogin)
+  })
+
+  it('leaves out every service that needs the image, and fails the project when nothing is left', async () => {
+    const mine = groupPlan(WITH_APP)
+    const both = composeCreateArgs(mine.target, ['web', 'db']).join(' ')
+    const configKey = [...composeBaseArgs(mine.target), 'config', '--format', 'json'].join(' ')
+    const h = port({
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [both]: { ok: false, code: 1, stderr: 'target web: failed to solve: exit code 2' },
+      [configKey]: { stdout: JSON.stringify({ services: { web: {}, db: { depends_on: ['web'] } } }) },
+    })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    expect(h.calls.map((c) => c.join(' '))).toContain(configKey)
+    const outcome = result.ok ? result.projects.get(ROOT) : undefined
+    expect(outcome?.ok).toBe(false)
+    expect(outcome?.ok === false ? outcome.detail : '').toContain(buildFailedSentence('web'))
+  })
+
+  it('stops trying when the same image fails again', async () => {
+    const mine = groupPlan(WITH_APP)
+    const both = composeCreateArgs(mine.target, ['web', 'db']).join(' ')
+    const dbOnly = composeCreateArgs(mine.target, ['db']).join(' ')
+    const configKey = [...composeBaseArgs(mine.target), 'config', '--format', 'json'].join(' ')
+    const failure = { ok: false, code: 1, stderr: 'target web: failed to solve: exit code 2' }
+    const h = port({
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [both]: failure,
+      [configKey]: { ok: false, code: 1 },
+      [dbOnly]: failure,
+    })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    expect(h.calls.filter((c) => c.join(' ') === dbOnly)).toHaveLength(1)
+    expect(result.ok ? result.projects.get(ROOT)?.ok : null).toBe(false)
+  })
+
+  it('builds every image on its own first, says which is building, and leaves out each one that failed with what needs it', async () => {
+    const mine = groupPlan(WITH_APP)
+    const base = composeBaseArgs(mine.target)
+    const configKey = [...base, 'config', '--format', 'json'].join(' ')
+    const buildWeb = [...base, 'build', 'web'].join(' ')
+    const buildApi = [...base, 'build', 'api'].join(' ')
+    const dbOnly = composeCreateArgs(mine.target, ['db']).join(' ')
+    const h = port({
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      // web needs api; both build; db is pulled.
+      [configKey]: { stdout: JSON.stringify({ services: { web: { build: { context: '.' }, depends_on: ['api'] }, api: { build: { context: 'api' } }, db: { image: 'postgres' } } }) },
+      [buildWeb]: {},
+      [buildApi]: { ok: false, code: 1, stderr: '#3 0.4 error: Failed to fetch (401 Unauthorized)' },
+      [dbOnly]: {},
+    })
+    const progress: string[] = []
+    const result = await h.thread.prepare({
+      threadId: THREAD,
+      groups: [mine],
+      beforeStop: () => undefined,
+      onBuild: (_root, service, building) => progress.push(`${service}:${building ? 'on' : 'off'}`),
+    })
+    // Positive first: both images were built, each on its own, before the create.
+    const order = h.calls.map((c) => c.join(' '))
+    expect(order).toEqual(expect.arrayContaining([buildWeb, buildApi]))
+    expect(order.indexOf(buildApi)).toBeLessThan(order.indexOf(dbOnly))
+    expect(progress.sort()).toEqual(['api:off', 'api:on', 'web:off', 'web:on'])
+    // api failed; web needs it, so it is left out too; db is created alone.
+    const outcome = result.ok ? result.projects.get(ROOT) : undefined
+    expect(outcome).toEqual({ ok: true, newVolumes: true, leftOut: { api: expect.any(String), web: needsFailedSentence('api') } })
+    const apiSentence = outcome?.ok === true ? outcome.leftOut?.['api'] ?? '' : ''
+    expect(apiSentence.startsWith(buildFailedSentence('api', 'others-start'))).toBe(true)
+    expect(apiSentence).toContain(DOCKER_SENTENCE.buildLogin)
+  })
+
+  it('reads the images Compose builds for the services, through what they need', () => {
+    const config = JSON.stringify({ services: { web: { build: '.', depends_on: { api: {} } }, api: { build: { context: 'api' } }, db: { image: 'pg' }, lab: { build: '.' } } })
+    expect(buildableIn(config, ['web', 'db'])?.sort()).toEqual(['api', 'web'])
+    expect(buildableIn(config, ['db'])).toEqual([])
+    expect(buildableIn('nope', ['web'])).toBeNull()
+  })
+
+  it('reads who needs a service through any chain, from the configuration Docker prints', () => {
+    const config = JSON.stringify({ services: { a: {}, b: { depends_on: ['a'] }, c: { depends_on: { b: { condition: 'service_started' } } }, d: {} } })
+    expect(dependentsIn(config, 'a').sort()).toEqual(['b', 'c'])
+    expect(dependentsIn(config, 'd')).toEqual([])
+    expect(dependentsIn('not json', 'a')).toEqual([])
   })
 
   it('knows the volumes were already there, so seeds will not run again', async () => {
@@ -511,6 +791,16 @@ describe('dataCommands — through the guard', () => {
     expect(again.items.map((item) => item.kind)).toEqual(['migration'])
     // Deciding runs nothing: Docker was only asked whose containers run and what the services' settings are.
     expect(h.calls.length).toBeGreaterThan(0)
+    expect(onlyReads(h.calls)).toBe(true)
+  })
+
+  it("doesn't run a migration a started service already runs each time it starts", async () => {
+    const runsItself = { stdout: JSON.stringify({ services: { web: { command: 'sh -c "alembic upgrade head && serve"' }, db: {} } }) }
+    // Positive control: without that command, the migration is offered.
+    const plain = port({ ...OURS, [configKey()]: { stdout: JSON.stringify({ services: { web: {}, db: {} } }) } }, { detectDataCommands: async () => detected })
+    expect((await plain.thread.dataCommands(groupPlan(WITH_APP), false)).items.map((item) => item.kind)).toEqual(['migration'])
+    const h = port({ ...OURS, [configKey()]: runsItself }, { detectDataCommands: async () => detected })
+    expect(await h.thread.dataCommands(groupPlan(WITH_APP), false)).toEqual({ items: [], notice: null })
     expect(onlyReads(h.calls)).toBe(true)
   })
 
@@ -607,5 +897,350 @@ describe('dataCommands — through the guard', () => {
     const result = await h.thread.dataCommands(groupPlan(WITH_APP), true)
     expect(result.items).toEqual([])
     expect(result.notice).not.toBeNull()
+  })
+})
+
+describe('createFailureDetail', () => {
+  // BuildKit's plain output when a dependency install is refused a login: the
+  // tail is the Dockerfile excerpt, the cause is a few steps above it.
+  const BUILD_OUTPUT = [
+    '#12 [worker 5/9] RUN uv sync --frozen --no-dev',
+    '#12 1.204 error: Failed to fetch: https://packages.example.test/simple/httpx/',
+    '#12 1.204   Caused by: HTTP status client error (401 Unauthorized) for url',
+    '#12 ERROR: process "/bin/sh -c uv sync --frozen --no-dev" did not complete successfully: exit code 2',
+    '------',
+    '  45 |     RUN --mount=type=cache,target=/root/.cache/uv \\',
+    '  46 | >>>   uv sync --frozen --no-dev',
+    '  47 |',
+    '--------------------',
+    'target worker: failed to solve: process "/bin/sh -c uv sync --frozen --no-dev" did not complete successfully: exit code 2',
+  ].join('\n')
+
+  it('names the image that did not build and keeps its error lines, not the Dockerfile excerpt', () => {
+    const detail = createFailureDetail(BUILD_OUTPUT)
+    expect(detail.startsWith("The worker image didn't build, so this conversation's services didn't start.")).toBe(true)
+    expect(detail).toContain(DOCKER_SENTENCE.buildLogin)
+    expect(detail).toContain('error: Failed to fetch: https://packages.example.test/simple/httpx/')
+    expect(detail).toContain('Caused by: HTTP status client error (401 Unauthorized) for url')
+    expect(detail).not.toContain('46 | >>>')
+    expect(detail).not.toContain('#12 1.204')
+  })
+
+  it('says nothing about a login when the build failed for another reason', () => {
+    const detail = createFailureDetail('#4 0.5 error: no such file: requirements.txt\ntarget api: failed to solve: exit code 1')
+    expect(detail.startsWith("The api image didn't build")).toBe(true)
+    expect(detail).not.toContain(DOCKER_SENTENCE.buildLogin)
+    expect(detail).toContain('error: no such file: requirements.txt')
+  })
+
+  it('keeps the general sentence and the last lines when nothing was built', () => {
+    expect(createFailureDetail('Error: pull access denied for shop-api')).toBe(
+      `${DOCKER_SENTENCE.createFailed} Docker said:\nError: pull access denied for shop-api`,
+    )
+  })
+})
+
+describe('a build login nobody gave', () => {
+  it('fills an empty login pair from netrc for the build and create only, and hides it in what is shown', async () => {
+    const mine = groupPlan(WITH_APP)
+    const base = composeBaseArgs(mine.target)
+    const configKey = [...base, 'config', '--format', 'json'].join(' ')
+    const buildApi = [...base, 'build', 'api'].join(' ')
+    const buildWeb = [...base, 'build', 'web'].join(' ')
+    const dbOnly = composeCreateArgs(mine.target, ['db']).join(' ')
+    const login = { PKG_USERNAME: '', PKG_PASSWORD: '' }
+    const table: Record<string, Answer> = {
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [configKey]: {
+        stdout: JSON.stringify({
+          services: {
+            web: { build: { context: '/repos/shop' }, depends_on: ['api'] },
+            api: { build: { context: '/repos/shop', dockerfile: 'Dockerfile.api', args: login } },
+            db: { image: 'postgres' },
+          },
+        }),
+      },
+      [buildWeb]: {},
+      [buildApi]: { ok: false, code: 1, stderr: 'error: 401 for dev@example.test using tok-123456' },
+      [dbOnly]: {},
+    }
+    const envs = new Map<string, Record<string, string> | undefined>()
+    const runner: DockerRunner = {
+      run: async (args, opts) => {
+        const key = args.join(' ')
+        envs.set(key, opts?.env)
+        const answer = table[key]
+        if (answer === undefined) throw new Error(`unexpected docker call: ${key}`)
+        return { ok: true, code: 0, stdout: '', stderr: '', timedOut: false, ...answer }
+      },
+    }
+    const files: Record<string, string> = { '/repos/shop/Dockerfile.api': 'FROM packages.example.test/python:3.12' }
+    const h = port(table, {
+      runner,
+      fs: { readFile: async (path) => files[path] ?? null, exists: async () => false },
+      netrc: async () => 'machine packages.example.test login dev@example.test password tok-123456',
+    })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    const filled = { PKG_USERNAME: 'dev@example.test', PKG_PASSWORD: 'tok-123456' }
+    expect(envs.get(buildApi)).toEqual(filled)
+    expect(envs.get(dbOnly)).toEqual(filled)
+    // The read of the configuration got nothing extra.
+    expect(envs.get(configKey)).toBeUndefined()
+    const shown = result.ok && result.projects.get(ROOT)?.ok === true ? JSON.stringify(result.projects.get(ROOT)) : ''
+    expect(shown).toContain('401')
+    expect(shown).not.toContain('tok-123456')
+    expect(shown).not.toContain('dev@example.test')
+  })
+
+  it('without a netrc reader, nothing is added to any call', async () => {
+    const mine = groupPlan(WITH_APP)
+    const base = composeBaseArgs(mine.target)
+    const configKey = [...base, 'config', '--format', 'json'].join(' ')
+    const buildApi = [...base, 'build', 'api'].join(' ')
+    const create = composeCreateArgs(mine.target, ['web', 'db']).join(' ')
+    const table: Record<string, Answer> = {
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [configKey]: { stdout: JSON.stringify({ services: { web: { image: 'w', depends_on: ['api'] }, api: { build: { context: '/repos/shop', args: { PKG_USERNAME: '', PKG_PASSWORD: '' } } }, db: { image: 'postgres' } } }) },
+      [buildApi]: {},
+      [create]: {},
+    }
+    const seen: (Record<string, string> | undefined)[] = []
+    const runner: DockerRunner = {
+      run: async (args, opts) => {
+        seen.push(opts?.env)
+        const answer = table[args.join(' ')]
+        if (answer === undefined) throw new Error(`unexpected docker call: ${args.join(' ')}`)
+        return { ok: true, code: 0, stdout: '', stderr: '', timedOut: false, ...answer }
+      },
+    }
+    const h = port(table, { runner, fs: { readFile: async () => 'FROM packages.example.test/x', exists: async () => false } })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    expect(result.ok).toBe(true)
+    expect(seen.length).toBeGreaterThan(3)
+    expect(seen.every((env) => env === undefined)).toBe(true)
+  })
+})
+
+describe('services that need no build start while the images build', () => {
+  it('reads which services need no image built here, through every chain', () => {
+    const config = JSON.stringify({
+      services: { db: { image: 'pg' }, cache: { image: 'redis', depends_on: ['db'] }, api: { build: '.', depends_on: ['db'] }, web: { image: 'node', depends_on: { api: {} } } },
+    })
+    expect(startsBeforeBuilds(config, ['db', 'cache', 'api', 'web'])).toEqual(['db', 'cache'])
+    expect(startsBeforeBuilds('nope', ['db'])).toEqual([])
+  })
+
+  it('creates them while a build still runs, says so, and creates the rest without touching them', async () => {
+    const mine = groupPlan(WITH_APP)
+    const base = composeBaseArgs(mine.target)
+    const configKey = [...base, 'config', '--format', 'json'].join(' ')
+    const buildApi = [...base, 'build', 'api'].join(' ')
+    const buildWeb = [...base, 'build', 'web'].join(' ')
+    const early = composeCreateArgs(mine.target, ['db']).join(' ')
+    const rest = composeCreateArgs(mine.target, ['web'], { noDeps: true }).join(' ')
+    const table: Record<string, Answer> = {
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [configKey]: { stdout: JSON.stringify({ services: { web: { build: { context: '.' }, depends_on: ['api'] }, api: { build: { context: 'api' } }, db: { image: 'postgres' } } }) },
+      [buildWeb]: {},
+      [early]: {},
+      [rest]: {},
+    }
+    let finishApi: () => void = () => undefined
+    const order: string[] = []
+    const runner: DockerRunner = {
+      run: async (args, opts) => {
+        const key = args.join(' ')
+        order.push(key)
+        if (key === buildApi) {
+          opts?.onOutput?.('#4 [api 2/6] RUN uv sync\n')
+          await new Promise<void>((resolve) => {
+            finishApi = resolve
+          })
+          order.push('api built')
+          return { ok: true, code: 0, stdout: '', stderr: '', timedOut: false }
+        }
+        const answer = table[key]
+        if (answer === undefined) throw new Error(`unexpected docker call: ${key}`)
+        return { ok: true, code: 0, stdout: '', stderr: '', timedOut: false, ...answer }
+      },
+    }
+    const h = port(table, { runner })
+    const events: string[] = []
+    const pending = h.thread.prepare({
+      threadId: THREAD,
+      groups: [mine],
+      beforeStop: () => undefined,
+      onEarlyStart: (_root, services) => events.push(`early:${services.join(',')}`),
+      onBuildProgress: (_root, service, p) => events.push(`${service}:${p.step}/${p.total}`),
+    })
+    for (let i = 0; i < 20 && !events.some((e) => e.startsWith('early')); i++) await Promise.resolve()
+    // Positive first: api is still building …
+    expect(order).toContain(buildApi)
+    expect(order).not.toContain('api built')
+    // … and db was already created and reported.
+    expect(order).toContain(early)
+    expect(events).toEqual(expect.arrayContaining(['early:db', 'api:2/6']))
+    finishApi()
+    const result = await pending
+    expect(result).toEqual({ ok: true, projects: new Map([[ROOT, { ok: true, newVolumes: true }]]) })
+    // The rest is created after the build, without db and without walking into it.
+    expect(order.indexOf(rest)).toBeGreaterThan(order.indexOf('api built'))
+    expect(order.filter((key) => key === early)).toHaveLength(1)
+  })
+})
+
+describe('a service is ready when its container says so', () => {
+  it('reads running and healthy from what Docker prints', () => {
+    expect(containerReady('running', 'Up 3 minutes (healthy)')).toBe(true)
+    expect(containerReady('running', 'Up 3 minutes')).toBe(true)
+    expect(containerReady('running', 'Up 8 minutes (health: starting)')).toBe(false)
+    expect(containerReady('running', 'Up 9 minutes (unhealthy)')).toBe(false)
+    expect(containerReady('created', 'Created')).toBe(false)
+    expect(containerReady('exited', 'Exited (1) 2 seconds ago')).toBe(false)
+  })
+
+  it('asks until the container is healthy, and stops asking when cancelled', async () => {
+    const mine = groupPlan(WITH_APP)
+    const key = `ps --all --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=${THREAD} --filter label=com.docker.compose.service=web --format {{.State}}\t{{.Status}}`
+    const answers = ['running\tUp 1 second (health: starting)\n', 'running\tUp 3 seconds (health: starting)\n', 'running\tUp 5 seconds (healthy)\n']
+    let asked = 0
+    const runner: DockerRunner = {
+      run: async (args) => {
+        if (args.join(' ') !== key) throw new Error(`unexpected docker call: ${args.join(' ')}`)
+        const stdout = answers[Math.min(asked, answers.length - 1)]
+        asked += 1
+        return { ok: true, code: 0, stdout, stderr: '', timedOut: false }
+      },
+    }
+    const h = port({}, { runner })
+    expect(await h.thread.waitReady(mine, 'web').result).toBe('ready')
+    expect(asked).toBe(3)
+
+    asked = 0
+    const waits: Array<() => void> = []
+    const slow = port({}, { runner, wait: () => new Promise<void>((resolve) => waits.push(resolve)) })
+    const wait = slow.thread.waitReady(mine, 'web')
+    for (let i = 0; i < 10 && waits.length === 0; i++) await Promise.resolve()
+    wait.cancel()
+    waits.splice(0).forEach((resolve) => resolve())
+    expect(await wait.result).toBe('cancelled')
+    expect(asked).toBe(1)
+  })
+})
+
+describe('an image already built for this code is reused, not built again', () => {
+  it('points the shared name at the kept image, builds only what has none, and keeps the new one under its key', async () => {
+    const mine = groupPlan(WITH_APP)
+    const base = composeBaseArgs(mine.target)
+    const config = JSON.stringify({
+      services: {
+        web: { build: { context: CHECKOUT, dockerfile: 'Dockerfile' }, depends_on: ['api'] },
+        api: { build: { context: `${CHECKOUT}/api`, dockerfile: 'Dockerfile' } },
+        db: { image: 'postgres' },
+      },
+    })
+    const git: DockerRunner = {
+      run: async (args, opts) => {
+        const where = opts?.cwd ?? ''
+        if (args[0] === 'rev-parse') return { ok: true, code: 0, stdout: where.endsWith('/api') ? 'a1a1a1a1\n' : 'b2b2b2b2\n', stderr: '', timedOut: false }
+        if (args[0] === 'status') return { ok: true, code: 0, stdout: '', stderr: '', timedOut: false }
+        throw new Error(`unexpected git call: ${args.join(' ')}`)
+      },
+    }
+    const reads = { git, readFile: async (path: string) => (path.endsWith('Dockerfile') ? 'FROM node\n' : null) }
+    const webRef = `flow-shop-web:${await imageKeyOf(config, 'web', reads)}`
+    const apiRef = `flow-shop-api:${await imageKeyOf(config, 'api', reads)}`
+    const projectName = mine.target.projectName
+    const table: Record<string, Answer> = {
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [[...base, 'config', '--format', 'json'].join(' ')]: { stdout: config },
+      [`image inspect --format {{.Id}} ${webRef}`]: { stdout: 'sha256:web\n' },
+      [`image inspect --format {{.Id}} ${apiRef}`]: { ok: false, code: 1, stderr: 'No such image' },
+      [`tag ${webRef} ${projectName}-web`]: {},
+      [[...base, 'build', 'api'].join(' ')]: {},
+      [`tag ${projectName}-api ${apiRef}`]: {},
+      [`image ls flow-shop-api --format {{.Tag}}\t{{.CreatedAt}}`]: { stdout: '' },
+      [composeCreateArgs(mine.target, ['db']).join(' ')]: {},
+      [composeCreateArgs(mine.target, ['web'], { noDeps: true }).join(' ')]: {},
+    }
+    const h = port(table, {
+      git,
+      fs: { readFile: async (path: string) => (path.endsWith('Dockerfile') ? 'FROM node\n' : null), exists: async () => false },
+    })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    expect(result).toEqual({ ok: true, projects: new Map([[ROOT, { ok: true, newVolumes: true }]]) })
+    const said = h.calls.map((call) => call.join(' '))
+    // Positive first: the service with no kept image was built and kept …
+    expect(said).toContain([...base, 'build', 'api'].join(' '))
+    expect(said.indexOf(`tag ${projectName}-api ${apiRef}`)).toBeGreaterThan(said.indexOf([...base, 'build', 'api'].join(' ')))
+    // … and the one with a kept image was pointed at it and never built.
+    expect(said).toContain(`tag ${webRef} ${projectName}-web`)
+    expect(said).not.toContain([...base, 'build', 'web'].join(' '))
+  })
+
+  it('builds as before when the code cannot be read exactly', async () => {
+    const mine = groupPlan(WITH_APP)
+    const base = composeBaseArgs(mine.target)
+    const config = JSON.stringify({ services: { web: { build: { context: CHECKOUT } } } })
+    const git: DockerRunner = { run: async () => ({ ok: false, code: 128, stdout: '', stderr: 'not a git repository', timedOut: false }) }
+    const table: Record<string, Answer> = {
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [[...base, 'config', '--format', 'json'].join(' ')]: { stdout: config },
+      [[...base, 'build', 'web'].join(' ')]: {},
+      [composeCreateArgs(mine.target, ['web', 'db']).join(' ')]: {},
+    }
+    const h = port(table, { git, fs: { readFile: async () => 'FROM node\n', exists: async () => false } })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    expect(result.ok).toBe(true)
+    const said = h.calls.map((call) => call.join(' '))
+    expect(said).toContain([...base, 'build', 'web'].join(' '))
+    expect(said.some((call) => call.startsWith('tag ') || call.startsWith('image inspect'))).toBe(false)
+  })
+})
+
+describe('Rebuild builds every image again', () => {
+  it('reuses no kept image, pulls a fresh base, and keeps the new image under its key', async () => {
+    const mine = groupPlan(WITH_APP)
+    const base = composeBaseArgs(mine.target)
+    const config = JSON.stringify({ services: { web: { build: { context: CHECKOUT, dockerfile: 'Dockerfile' } }, db: { image: 'postgres' } } })
+    const git: DockerRunner = {
+      run: async (args) => {
+        if (args[0] === 'rev-parse') return { ok: true, code: 0, stdout: 'b2b2b2b2\n', stderr: '', timedOut: false }
+        if (args[0] === 'status') return { ok: true, code: 0, stdout: '', stderr: '', timedOut: false }
+        throw new Error(`unexpected git call: ${args.join(' ')}`)
+      },
+    }
+    const readFile = async (path: string): Promise<string | null> => (path.endsWith('Dockerfile') ? 'FROM node\n' : null)
+    const webRef = `flow-shop-web:${await imageKeyOf(config, 'web', { git, readFile })}`
+    const projectName = mine.target.projectName
+    const table: Record<string, Answer> = {
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: '' },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [[...base, 'config', '--format', 'json'].join(' ')]: { stdout: config },
+      [`image inspect --format {{.Id}} ${webRef}`]: { stdout: 'sha256:web\n' },
+      [[...base, 'build', '--pull', 'web'].join(' ')]: {},
+      [`tag ${projectName}-web ${webRef}`]: {},
+      [`image ls flow-shop-web --format {{.Tag}}\t{{.CreatedAt}}`]: { stdout: '' },
+      [composeCreateArgs(mine.target, ['db']).join(' ')]: {},
+      [composeCreateArgs(mine.target, ['web'], { noDeps: true }).join(' ')]: {},
+    }
+    const h = port(table, { git, fs: { readFile, exists: async () => false } })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined, rebuild: true })
+    expect(result.ok).toBe(true)
+    const said = h.calls.map((call) => call.join(' '))
+    expect(said).toContain([...base, 'build', '--pull', 'web'].join(' '))
+    expect(said).toContain(`tag ${projectName}-web ${webRef}`)
+    expect(said).not.toContain(`tag ${webRef} ${projectName}-web`)
   })
 })

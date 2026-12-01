@@ -236,7 +236,9 @@ describe('published ports for the migration guard', () => {
       checkout: CHECKOUT,
     })
     expect(plan.publishedPorts).toEqual([{ service: 'db', published: 5433, target: 5432, hostIp: '127.0.0.1', protocol: 'tcp' }])
-    expect(plan.readableServices).toEqual(['db'])
+    // A service behind a profile is read and started; it publishes no port here.
+    expect(plan.readableServices).toEqual(['db', 'odd'])
+    expect(plan.profiles).toEqual(['debug'])
   })
 })
 
@@ -324,8 +326,8 @@ describe('a messy, realistic Compose file end to end', () => {
   }
 
   it('splits readable from unreadable services, each unreadable one with a plain reason', () => {
-    expect(plan.readableServices).toEqual(['api', 'db', 'cache', 'search', 'assets'])
-    expect(plan.unreadable.map((entry) => entry.service)).toEqual(['worker', 'docs', 'admin'])
+    expect(plan.readableServices).toEqual(['api', 'db', 'cache', 'docs', 'search', 'assets'])
+    expect(plan.unreadable.map((entry) => entry.service)).toEqual(['worker', 'admin'])
     for (const entry of plan.unreadable) plain(entry.reason)
     expect(plan.appService).toBe('api')
     expect(plan.problems).toEqual([])
@@ -352,6 +354,7 @@ describe('a messy, realistic Compose file end to end', () => {
     ])
     expect(plan.sharedBinds.map((bind) => [bind.service, bind.source])).toEqual([
       ['db', '/Users/someone/dumps'],
+      ['docs', '../shared-docs'],
       ['assets', '../shared-assets'],
     ])
     for (const bind of plan.sharedBinds) plain(bind.reason)

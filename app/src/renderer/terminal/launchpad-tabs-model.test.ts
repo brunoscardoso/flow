@@ -1,7 +1,12 @@
 import type { RunGroupState, RunStepState, RunStepStatus } from '../../shared/run-setup'
 import {
   DEFAULT_GROUP_VIEW,
+  filterSteps,
+  GroupFilterMemory,
   GroupViewMemory,
+  groupDots,
+  goingKind,
+  stepKind,
   groupMenu,
   groupTabFace,
   groupTabId,
@@ -304,5 +309,83 @@ describe('UI text (forbidden-pattern #12)', () => {
     }
     expect(all.length).toBeGreaterThan(20)
     expect(offenders).toEqual([])
+  })
+})
+
+describe('the Commands | Docker filter', () => {
+  const dockerStep = (name: string, status: RunStepStatus): RunStepState =>
+    step(name, status, { key: `docker::${name}`, docker: { projectRoot: CORE, service: name } })
+  const mixed = (commands: RunStepStatus, docker: RunStepStatus): RunStepState[] => [
+    step('web', commands),
+    step('api', commands),
+    dockerStep('postgres', docker),
+    dockerStep('redis', docker),
+  ]
+
+  it('tells a Docker service from a command', () => {
+    expect(stepKind(dockerStep('postgres', 'idle'))).toBe('docker')
+    expect(stepKind(step('web', 'idle'))).toBe('commands')
+  })
+
+  it('names the kind that is going, both, or none', () => {
+    expect(goingKind(mixed('running', 'idle'))).toBe('commands')
+    expect(goingKind(mixed('stopped', 'starting'))).toBe('docker')
+    expect(goingKind(mixed('ready', 'running'))).toBe('both')
+    expect(goingKind(mixed('idle', 'exited'))).toBeNull()
+  })
+
+  it('keeps only the chosen kind, in step order', () => {
+    const steps = mixed('idle', 'idle')
+    expect(filterSteps(steps, 'docker').map((s) => s.name)).toEqual(['postgres', 'redis'])
+    expect(filterSteps(steps, 'commands').map((s) => s.name)).toEqual(['web', 'api'])
+    expect(filterSteps(steps, 'both')).toHaveLength(4)
+  })
+
+  it('is not offered when the group holds one kind', () => {
+    const memory = new GroupFilterMemory()
+    expect(memory.get(SCOPE, [step('web', 'running'), step('api', 'idle')])).toEqual({ filter: 'both', offered: false })
+  })
+
+  it('shows both before anything starts, then the kind that was started', () => {
+    const memory = new GroupFilterMemory()
+    expect(memory.get(SCOPE, mixed('idle', 'idle'))).toEqual({ filter: 'both', offered: true })
+    expect(memory.get(SCOPE, mixed('idle', 'starting')).filter).toBe('docker')
+    // Stopped again: the last kind that ran stays shown.
+    expect(memory.get(SCOPE, mixed('idle', 'stopped')).filter).toBe('docker')
+    expect(memory.get(SCOPE, mixed('running', 'stopped')).filter).toBe('commands')
+  })
+
+  it('keeps a pick until a different kind starts', () => {
+    const memory = new GroupFilterMemory()
+    expect(memory.get(SCOPE, mixed('idle', 'running')).filter).toBe('docker')
+    memory.pick(SCOPE, 'both')
+    expect(memory.get(SCOPE, mixed('idle', 'running')).filter).toBe('both')
+    expect(memory.get(SCOPE, mixed('idle', 'stopped')).filter).toBe('both')
+    expect(memory.get(SCOPE, mixed('starting', 'stopped')).filter).toBe('commands')
+  })
+
+  it('remembers each group on its own', () => {
+    const memory = new GroupFilterMemory()
+    memory.get(SCOPE, mixed('idle', 'running'))
+    expect(memory.get(`${APP}::t2`, mixed('idle', 'idle')).filter).toBe('both')
+  })
+})
+
+describe('the group tab dots', () => {
+  it('stand for the group with three dots, never one per step', () => {
+    expect(groupDots(Array(10).fill('off'))).toEqual(['off', 'off', 'off'])
+    expect(groupDots(['ok', 'ok', 'ok', 'ok', 'ok', 'off'])).toEqual(['ok', 'ok', 'off'])
+    expect(groupDots(['off', 'ok', 'off', 'off', 'off'])).toEqual(['ok', 'off', 'off'])
+    expect(groupDots(['ok', 'busy', 'bad', 'off', 'ok'])).toEqual(['bad', 'busy', 'ok'])
+    expect(groupDots(['busy', 'busy', 'busy', 'ok'])).toEqual(['busy', 'busy', 'ok'])
+  })
+
+  it('a group of three or fewer keeps one dot per step', () => {
+    expect(groupDots(['ok', 'off'])).toEqual(['ok', 'off'])
+  })
+
+  it('the tab face carries at most three', () => {
+    const steps = Array.from({ length: 9 }, (_, index) => step(`s${index}`, 'idle'))
+    expect(groupTabFace(steps).dots).toHaveLength(3)
   })
 })

@@ -20,7 +20,10 @@ import {
   LAUNCHPAD_TAB_STRINGS as S,
   paneFace,
   selectedStep,
+  stepIsGoing,
   subBar,
+  type GroupFilter,
+  type GroupFilterView,
   type GroupLayout,
   type GroupSelection,
   type GroupView,
@@ -37,8 +40,14 @@ export interface LaunchpadGroupDeps {
   fit(terminalId: string): void
   select(selection: GroupSelection): void
   setLayout(layout: GroupLayout): void
+  /** Show the commands, the Docker services, or both. */
+  setFilter(filter: GroupFilter): void
+  /** Restart, or start when nothing shown runs, every step the filter shows. */
   restartAll(): void
+  /** End every step the filter shows. */
   stopAll(): void
+  /** Clear the output of every step the filter shows — its pane and its One log lines. */
+  clearAll(): void
   restartStep(stepKey: string): void
   startStep(stepKey: string): void
   stopStep(stepKey: string): void
@@ -49,8 +58,11 @@ export interface LaunchpadGroupDeps {
 
 export interface LaunchpadGroupInput {
   scopeKey: string
+  /** The steps shown — already narrowed by the filter. */
   steps: RunStepState[]
   view: GroupView
+  /** Commands | Docker | Both, when the group holds both kinds. */
+  filter?: GroupFilterView
 }
 
 interface Pane {
@@ -217,10 +229,32 @@ export class LaunchpadGroupView {
 
   #renderBar(input: LaunchpadGroupInput): void {
     const bar = subBar(input.steps, input.view, (root) => this.#deps.projectNameOf(root))
-    const signature = JSON.stringify(bar)
+    const filter = input.filter ?? null
+    const signature = JSON.stringify([
+      bar,
+      filter,
+      input.steps.some(stepIsGoing),
+      input.steps.every((step) => step.terminalId === null),
+    ])
     if (signature === this.#barSignature) return
     this.#barSignature = signature
     this.#bar.textContent = ''
+    if (filter !== null && filter.offered) {
+      const choices: Array<[GroupFilter, string, string]> = [
+        ['commands', S.filterCommands, S.filterCommandsTitle],
+        ['docker', S.filterDocker, S.filterDockerTitle],
+        ['both', S.filterBoth, S.filterBothTitle],
+      ]
+      const buttons = choices.map(([value, label, title]) => {
+        const choice = button(label, title, () => this.#deps.setFilter(value))
+        choice.dataset['filter'] = value
+        choice.setAttribute('aria-pressed', String(filter.filter === value))
+        return choice
+      })
+      const group = segment(S.filterGroup, buttons)
+      group.classList.add('fl-lp-filter')
+      this.#bar.appendChild(group)
+    }
     const picks = document.createElement('div')
     picks.className = 'fl-lp-picks'
     for (const item of bar.items) {
@@ -249,6 +283,21 @@ export class LaunchpadGroupView {
       log.dataset['layout'] = 'log'
       log.setAttribute('aria-pressed', String(bar.layout === 'log'))
       this.#bar.appendChild(segment(S.layoutGroup, [tiles, log]))
+    }
+    const clear = button(S.clearAll, S.clearAllTitle, () => {
+      this.#deps.clearAll()
+      if (this.#shown && !this.#log.hidden) this.#renderLog(true)
+    })
+    clear.dataset['action'] = 'clear-all'
+    clear.disabled = input.steps.every((step) => step.terminalId === null)
+    this.#bar.appendChild(clear)
+    // Nothing shown is running: Start all. Otherwise Restart all and Stop all.
+    // Each acts on the steps shown — the filter narrows them.
+    if (!input.steps.some(stepIsGoing)) {
+      const start = button(S.startAll, S.startAllTitle, () => this.#deps.restartAll())
+      start.dataset['action'] = 'start-all'
+      this.#bar.appendChild(segment(S.wholeGroup, [start]))
+      return
     }
     const restart = button(S.restartAll, S.restartAllTitle, () => this.#deps.restartAll())
     restart.dataset['action'] = 'restart-all'
@@ -286,7 +335,8 @@ export class LaunchpadGroupView {
       if (host === null || step.terminalId === null) {
         this.#unplace(pane)
         pane.placeholder.hidden = false
-        pane.placeholder.textContent = face.tooltip.length > 0 && step.status !== 'idle' ? face.tooltip : S.notStarted
+        const text = face.tooltip.length > 0 && step.status !== 'idle' ? face.tooltip : S.notStarted
+        showPlaceholder(pane.placeholder, text, step.status === 'starting')
         continue
       }
       pane.placeholder.hidden = true
@@ -477,6 +527,7 @@ function injectLaunchpadStyles(): void {
       font-family: var(--fl-font-ui);
       font-size: 12px;
     }
+    .fl-lp-filter { flex: none; }
     .fl-lp-picks { display: flex; flex-wrap: wrap; gap: 2px; min-width: 0; }
     .fl-lp-pick {
       display: inline-flex;
@@ -574,6 +625,11 @@ function injectLaunchpadStyles(): void {
     .fl-lp-slot { position: relative; flex: 1; min-height: 0; min-width: 0; }
     .fl-lp-slot > .fl-term-host { position: absolute; inset: 0; height: auto; }
     .fl-lp-placeholder {
+      position: absolute;
+      inset: 0;
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
       padding: 10px 12px;
       color: var(--fl-color-text-secondary);
       font-family: var(--fl-font-ui);
@@ -591,6 +647,9 @@ function injectLaunchpadStyles(): void {
       user-select: text;
     }
     .fl-lp-log[hidden] { display: none; }
+    .fl-lp-placeholder[hidden] { display: none; }
+    .fl-lp-placeholder.waiting { display: flex; align-items: center; justify-content: center; padding: 16px 24px; }
+    .fl-lp-placeholder.waiting fl-loading { max-width: 420px; color: var(--fl-color-text-secondary); --fl-loading-size: 36px; }
     .fl-lp-line { white-space: pre-wrap; overflow-wrap: anywhere; }
     .fl-lp-tag {
       display: inline-block;
@@ -601,4 +660,26 @@ function injectLaunchpadStyles(): void {
     .fl-lp-log-empty { color: var(--fl-color-text-secondary); font-family: var(--fl-font-ui); }
   `
   document.head.appendChild(style)
+}
+
+/**
+ * A pane with no terminal yet: a starting step shows Flow's loading mark with
+ * its sentence under it; anything else shows the sentence alone. Redrawn only
+ * when what it says changes, so the mark's wave is not restarted by every
+ * state update.
+ */
+function showPlaceholder(placeholder: HTMLElement, text: string, waiting: boolean): void {
+  const signature = `${waiting ? 'wait' : 'text'}:${text}`
+  if (placeholder.dataset['shown'] === signature) return
+  placeholder.dataset['shown'] = signature
+  placeholder.classList.toggle('waiting', waiting)
+  placeholder.textContent = ''
+  if (!waiting) {
+    placeholder.textContent = text
+    return
+  }
+  const mark = document.createElement('fl-loading')
+  mark.setAttribute('size', 'large')
+  mark.setAttribute('label', text)
+  placeholder.appendChild(mark)
 }

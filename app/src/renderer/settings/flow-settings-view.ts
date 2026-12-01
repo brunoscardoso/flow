@@ -72,6 +72,7 @@ import {
   type RuntimeAuthAnswer,
 } from './runtime-ready'
 import { loadingMark } from '../components/fl-loading'
+import { DevSetupSection, devSetupDrafts } from './dev-setup-section'
 
 const OPEN_EVENT = 'flow:open-flow-settings'
 const ONBOARDED_KEY = 'flow.onboarded'
@@ -249,6 +250,8 @@ class FlowSettingsView {
   #warningsHost: HTMLElement | null = null
   /** The provisioning card — the only root-data-dependent node, swapped alone. */
   #provisioningSection: HTMLElement | null = null
+  /** "Docker for development" — its own element and state, kept across redraws of the fields. */
+  #devSetup: DevSetupSection | null = null
   /** The caption under the Runtime select saying whether the provider is pinned
    *  to this project or inherited from the app default — populated async from
    *  settings:getProjectProvider, skipped when an older preload lacks it. */
@@ -284,6 +287,8 @@ class FlowSettingsView {
   #storage: StoragePage | null = null
 
   constructor() {
+    // Drafts the agent sends while this page is closed are kept for it.
+    devSetupDrafts.start()
     injectSettingsStyles()
     injectFlowSettingsStyles()
 
@@ -418,6 +423,10 @@ class FlowSettingsView {
       console.warn('flow: failed to load project roots', error)
       this.#root = undefined
     }
+    // The Docker dev setup belongs to this project: made once per open, so a
+    // redraw of the fields never loses what is being typed in it.
+    this.#devSetup?.dispose()
+    this.#devSetup = new DevSetupSection(target, target.split('/').filter(Boolean).pop() ?? target)
     this.#renderSections()
     if (sectionId !== undefined && this.#scrollToSection(sectionId)) return
     // #1455: an overlay that owns the keyboard has to actually HOLD it. This one
@@ -510,6 +519,8 @@ class FlowSettingsView {
    * different things about the same situation.
    */
   #showNoProject(): void {
+    this.#devSetup?.dispose()
+    this.#devSetup = null
     this.#rootPath = null
     this.#root = undefined
     this.#owning.clear()
@@ -613,6 +624,7 @@ class FlowSettingsView {
       }
       this.#body.appendChild(el)
     }
+    if (this.#devSetup !== null) this.#body.appendChild(this.#devSetup.element)
     this.#provisioningSection = this.#renderProvisioningSection()
     this.#body.appendChild(this.#provisioningSection)
   }

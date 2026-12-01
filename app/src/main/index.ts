@@ -2,11 +2,12 @@ import { app, BrowserWindow, dialog, nativeImage, safeStorage, session, shell } 
 import { realpath as realpathAsync } from 'fs/promises'
 import { readLearnLog, recordLearnEvent } from './project/learn-log'
 import { basename, dirname, join, resolve } from 'path'
-import { release } from 'os'
+import { homedir, release } from 'os'
 import { randomUUID } from 'crypto'
 import { execFile } from 'child_process'
 import { existsSync, mkdirSync, statSync, readdirSync as nodeReaddirSync } from 'fs'
 import { promises as fsPromises } from 'fs'
+import { readNetrcFile } from './run/build-logins'
 
 // Product name — in DEV the app menu / dock otherwise read "Electron" (the
 // bundle name only applies once packaged). Set it before app is ready so the
@@ -218,6 +219,10 @@ import { CommandUsageStore, onceUsageSuggestions, rankOnceSuggestions, rankSugge
 import { nodeSuggestFs, suggestOnceSteps, suggestRunSteps } from './run/run-suggest'
 import { RunSupervisor } from './run/run-supervisor'
 import { createDockerRunner, type DockerRunner } from './run/docker-runner'
+import { createCodeChoices } from './run/code-choices'
+import { createRunPicks } from './run/run-picks'
+import { checkDevSetup, createDevSetups, devSetupProblem } from './run/dev-setup'
+import { readComposeDescription } from './run/compose-describe'
 import { COMPOSE_OVERRIDES_DIR, createOverrideFiles, listProjectVolumes } from './run/compose-thread-store'
 import { projectDataSlug } from './run/compose-thread'
 import { stopDockerOnThreadArchived } from './run/docker-on-thread-archived'
@@ -225,7 +230,7 @@ import { readThreadVolumes, releaseThreadVolumes } from './run/thread-volumes'
 import { deleteKeptData, readKeptData } from './run/kept-data'
 import { createLiveThreads, emptyThreadDataOf, readDockerElsewhere, readThreadData, restartThreadDocker } from './run/thread-data'
 import { detectDataCommands } from './run/run-suggest'
-import { createThreadDocker, createThreadDockerSource, dockerPlansOf } from './run/thread-docker'
+import { composeProjectName, createThreadDocker, createThreadDockerSource, dockerPlansOf } from './run/thread-docker'
 import { createComposePresence } from './run/compose-describe'
 import { createRunScriptFiles } from './run/run-script-files'
 import { wireShellPersistence } from './terminal/shell-persistence'
@@ -2038,6 +2043,9 @@ function bootstrapMainProcess(): void {
       launchpadTools: ({ threadId }) => ({
         threadId,
         deliver: (proposal) => broadcast('run:scriptProposal', proposal),
+        // A Docker dev setup the agent drafted goes to the project's settings
+        // page, unsaved; the person checks and saves it.
+        deliverDevSetup: (proposal) => broadcast('run:devSetupProposal', proposal),
       }),
       accountResolver,
       getModelRouting: () => appSettings.getModelRouting(),
@@ -3812,13 +3820,32 @@ const understandFeature = async (request: {
     // A conversation's own Docker data: the override files live in the app's
     // data folder, never in the project (FR-4).
     const overrides = createOverrideFiles({ dir: join(app.getPath('userData'), COMPOSE_OVERRIDES_DIR) })
+    // Which copy of another project a Docker service runs: a person's answer, kept per conversation.
+    const codeChoices = createCodeChoices({ dir: join(app.getPath('userData'), COMPOSE_OVERRIDES_DIR) })
+    // Which steps Run all leaves out: a person's ticks in the Run menu, per project.
+    const runPicks = createRunPicks({ dir: join(app.getPath('userData'), COMPOSE_OVERRIDES_DIR) })
+    // Each project's Docker dev setup: kept on this computer, shared by its conversations (dev-setup.ts).
+    const devSetups = createDevSetups({ dir: join(app.getPath('userData'), COMPOSE_OVERRIDES_DIR) })
     const setups = new RunSetupStore({
+      picks: runPicks,
       threads: threadStore,
       personal: appSettings,
       // A conversation's Run combines the steps of all its projects; a step
       // for a project outside the conversation never runs there, so Workspace
       // siblings are not offered.
-      docker: createThreadDockerSource({ fs: suggestFs, overrides }),
+      docker: createThreadDockerSource({
+        fs: suggestFs,
+        overrides,
+        choices: codeChoices,
+        devSetups,
+        entries: async (path) => {
+          try {
+            return await fsPromises.readdir(path)
+          } catch {
+            return null
+          }
+        },
+      }),
     })
     const threadDocker = createThreadDocker({
       runner: dockerRunner(),
@@ -3836,6 +3863,12 @@ const understandFeature = async (request: {
       },
       processEnv: process.env,
       opener: (path) => shell.openPath(path),
+      // A build's empty login pair is filled from the person's own netrc,
+      // for that build only (build-logins.ts). Read, never written.
+      netrc: () => readNetrcFile(join(homedir(), '.netrc')),
+      // Reads a build context's content, so an image built for the same code
+      // is reused instead of built again (image-cache.ts). Read-only git calls.
+      git: createDockerRunner({ command: 'git' }),
     })
     // USAGE SUGGESTIONS (a): the commands a person enters in Flow's own
     // interactive shells, keyed by the terminal's project; one writer, written
@@ -3975,8 +4008,50 @@ const understandFeature = async (request: {
           return answer
         },
         liveThreads: () => liveThreads.read(),
+        chooseCode: (threadId, projectRoot, sourceRoot, choice) => codeChoices.write(threadId, projectRoot, sourceRoot, choice),
       },
       openDocker: () => threadDocker.openDocker(),
+      devSetup: {
+        read: async (rootPath) => {
+          const available = await hasCompose(rootPath)
+          return { available, text: available ? ((await devSetups.read(projectDataSlug(rootPath))) ?? '') : '' }
+        },
+        save: async (rootPath, text) => {
+          const problem = devSetupProblem(text)
+          if (problem !== null) return { ok: false, detail: problem }
+          try {
+            await devSetups.write(projectDataSlug(rootPath), text)
+            return { ok: true }
+          } catch {
+            return { ok: false, detail: "Flow couldn't save it." }
+          }
+        },
+        check: async (rootPath, text) => {
+          const compose = await readComposeDescription(rootPath, suggestFs)
+          if (compose === null) return { ok: false, sentence: 'This project has no Compose file.', changed: [], mounted: [] }
+          const slug = projectDataSlug(rootPath)
+          return checkDevSetup({
+            text,
+            projectRoot: rootPath,
+            dataDir: join(app.getPath('userData'), COMPOSE_OVERRIDES_DIR),
+            baseArgs: [
+              'compose',
+              '-p',
+              composeProjectName(rootPath, compose.text),
+              '-f',
+              join(rootPath, compose.file),
+              ...(compose.projectOverride === null ? [] : ['-f', join(rootPath, compose.projectOverride)]),
+              '--project-directory',
+              rootPath,
+              '--profile',
+              '*',
+            ],
+            scratch: (draft) => devSetups.scratchCopy(slug, draft, rootPath),
+            runner: dockerRunner(),
+          })
+        },
+      },
+      picks: runPicks,
       keptData: {
         read: () => readKeptData(keptDataDeps),
         delete: (request) => deleteKeptData(keptDataDeps, request),

@@ -8,6 +8,8 @@ import type {
   RunView,
 } from '../../shared/run-setup'
 import {
+  codeAskCopy,
+  pendingCodeChoices,
   DOCKER_STRINGS,
   dockerMenuGroup,
   switchSentence,
@@ -270,6 +272,7 @@ function uiStrings(): string[] {
     ...Object.values(DOCKER_STRINGS),
     ...Object.values(SETUP_STRINGS),
     setupTitle([{ name: 'lumen-app' }, { name: 'lumen-core' }]),
+    ...Object.values(codeAskCopy({ projectRoot: ROOT, service: 'lumen-web', sourceRoot: '/work/app', sourceName: 'lumen-app' })),
   ]
   const statuses: RunStepStatus[] = ['idle', 'waiting', 'starting', 'running', 'ready', 'exited', 'stopped', 'blocked', 'timed-out']
   for (const status of statuses) {
@@ -364,6 +367,7 @@ function dockerView(dockerSteps: RunStepState[], extra: Partial<RunGroupState> =
           dataServices: ['db'],
           volumes: [],
           unreadable: [],
+          codeChoices: [],
           folded: [],
           notes: [],
         },
@@ -526,12 +530,12 @@ describe('scripts in the Launchpad menu and the ask', () => {
 describe('the Run menu’s Docker section — its three faces', () => {
   const idle = (): RunView => dockerView([dockerStep('db', 'idle'), dockerStep('redis', 'idle'), dockerStep('api', 'idle')], {}, [step('web', 'idle')])
 
-  it('not started: the services by name, what Start Docker does, and the button — no service rows or tools', () => {
+  it('not started: how many services, what Start Docker does, each service, and the button — no tools', () => {
     const group = dockerMenuGroup(idle())!
     expect(group).toMatchObject({
       mode: 'start',
-      serviceNames: 'db, redis, api',
-      sentence: "Starts this project's containers with this thread's own data.",
+      serviceNames: '3 services',
+      sentence: "Starts every service of this thread's projects in Docker, with this thread's own data. Commands that do the same job don't start.",
       primary: { label: 'Start Docker', icon: 'play' },
       liveHere: false,
       canStop: false,
@@ -540,6 +544,55 @@ describe('the Run menu’s Docker section — its three faces', () => {
     const menu = launchpadMenu(idle())
     expect(menu.runAll).toMatchObject({ shown: true, disabled: false })
     expect(menu.local).toHaveLength(1)
+  })
+
+  it('lists every service, and the ones that do not start dimmed, each with its short why and the full sentence on hover', () => {
+    const v = idle()
+    v.resolution.docker![0]!.unreadable = [
+      { service: 'lab', reason: "Its code isn't in this conversation's copy of the project.", kind: 'no-code' },
+      { service: 'web', reason: 'Waiting for your answer.', kind: 'awaiting' },
+      { service: 'odd', reason: 'Flow could not read it.' },
+    ]
+    const group = dockerMenuGroup(v)!
+    expect(group.serviceNames).toBe('6 services')
+    expect(group.skipped.map((row) => [row.name, row.note, row.dim])).toEqual([
+      ['lab', DOCKER_STRINGS.skippedNoCode, true],
+      ['web', DOCKER_STRINGS.skippedAwaiting, true],
+      ['odd', DOCKER_STRINGS.skippedUnreadable, true],
+    ])
+    expect(group.skipped[0]!.title).toBe("Its code isn't in this conversation's copy of the project.")
+    // A service not started yet shows the port it will answer on.
+    expect(group.services.find((row) => row.name === 'db')?.note).toBe('port 5432')
+  })
+
+  it('a command whose job a Docker service does: dimmed "Running in Docker", and Run all does not count it', () => {
+    const covered = dockerView([dockerStep('db', 'running'), dockerStep('redis', 'running'), dockerStep('api', 'running')], {}, [
+      step('db-local', 'idle', { inDocker: 'db serves port 5432 in Docker. Stop it in the Docker tab to run db-local on this computer.' }),
+      step('web', 'idle'),
+    ])
+    const resolvedLocal = covered.resolution.steps.find((s) => s.key === `${ROOT}::db-local`)!
+    resolvedLocal.coveredBy = { projectRoot: ROOT, service: 'db', port: 5432 }
+    const menu = launchpadMenu(covered)
+    const row = menu.local.find((r) => r.name === 'db-local')!
+    expect(row).toMatchObject({ note: DOCKER_STRINGS.inDocker, dim: true, tone: 'off' })
+    expect(row.title).toMatch(/^db serves port 5432 in Docker\./)
+    // Positive control: the other command is an ordinary row.
+    expect(menu.local.find((r) => r.name === 'web')?.dim).toBeUndefined()
+    expect(menu.runAll.summary).toBe(runAllSummary(true, 1))
+    // Only the uncovered command is left to start: Run all can still start it.
+    expect(menu.runAll.disabled).toBe(false)
+  })
+
+  it('the open questions before Start Docker: only unanswered ones, only in a conversation', () => {
+    const v = idle()
+    v.resolution.docker![0]!.codeChoices = [
+      { service: 'web', sourceRoot: '/work/app', sourceName: 'lumen-app', choice: null },
+      { service: 'admin', sourceRoot: '/work/admin', sourceName: 'lumen-admin', choice: 'use' },
+    ]
+    expect(pendingCodeChoices(v)).toEqual([{ projectRoot: ROOT, service: 'web', sourceRoot: '/work/app', sourceName: 'lumen-app' }])
+    expect(pendingCodeChoices(null)).toEqual([])
+    const ask = codeAskCopy(pendingCodeChoices(v)[0]!)
+    expect(ask).toMatchObject({ title: "web runs lumen-app's code", use: 'Use it and start', skip: 'Skip web' })
   })
 
   it('another thread’s data runs: whose, by title, and Switch to this thread', () => {
@@ -674,6 +727,13 @@ describe('the Run menu’s Docker group', () => {
     expect(face).toMatchObject({ title: 'api and billing both use port 5432', sentence: DOCKER_STRINGS.portClash, action: null })
   })
 
+  it('a service whose image is building says Building; one waiting on the rest says Starting', () => {
+    const group = dockerMenuGroup(
+      dockerView([dockerStep('web', 'starting', { building: true }), dockerStep('db', 'starting')]),
+    )!
+    expect(group.services.map((row) => row.note)).toEqual([DOCKER_STRINGS.building, 'Starting'])
+  })
+
   it('a service that stopped right away: its last lines and Reset data', () => {
     const s = dockerStep('db', 'exited', { exitCode: 1, offerReset: true, detail: 'This service stopped right after starting. Its last lines:\nFATAL: database files are incompatible' })
     const group = dockerMenuGroup(dockerView([s]))!
@@ -773,5 +833,44 @@ describe('Run all’s summary in the footer', () => {
     expect(runAllSummary(false, 0)).toBe('')
     const menu = launchpadMenu(dockerView([dockerStep('db', 'idle')], {}, [step('web', 'idle'), step('api', 'idle')]))
     expect(menu.runAll.summary).toBe('Docker and 2 commands')
+  })
+})
+
+describe('the Run menu ticks — what Run all starts', () => {
+  it('a step Run all starts is ticked, and a going one cannot be unticked until it stops', () => {
+    const v = dockerView([dockerStep('db', 'running'), dockerStep('redis', 'idle')], {}, [step('web', 'idle')])
+    const menu = launchpadMenu(v)
+    expect(menu.docker?.services.map((row) => [row.name, row.pick])).toEqual([
+      ['db', { on: true, disabled: true, title: DOCKER_STRINGS.pickBusyTitle }],
+      ['redis', { on: true, disabled: false, title: DOCKER_STRINGS.pickOnTitle }],
+    ])
+    expect(menu.local.find((row) => row.name === 'web')?.pick).toEqual({ on: true, disabled: false, title: DOCKER_STRINGS.pickOnTitle })
+  })
+
+  it('an unticked service and command are listed dimmed with the tick off, once each, and Run all counts what it starts', () => {
+    const v = dockerView([dockerStep('db', 'idle')], {}, [step('web', 'idle')])
+    v.resolution.docker![0]!.leftOut = ['worker']
+    v.resolution.leftOut = [{ ...v.resolution.steps.find((s) => s.name === 'web')!, key: `${ROOT}::api`, id: 'api', name: 'api' }]
+    // An old state row of the unticked service (it ran before) is not drawn twice.
+    v.state.steps.push(dockerStep('worker', 'stopped'))
+    const menu = launchpadMenu(v)
+    expect(menu.docker?.services.map((row) => [row.name, row.note, row.pick?.on])).toEqual([
+      ['db', 'port 5432', true],
+      ['worker', DOCKER_STRINGS.leftOut, false],
+    ])
+    expect(menu.docker?.services.find((row) => row.name === 'worker')).toMatchObject({ dim: true, tone: 'off', terminalId: null })
+    expect(menu.local.map((row) => [row.name, row.pick?.on])).toEqual([
+      ['web', true],
+      ['api', false],
+    ])
+    expect(menu.docker?.serviceNames).toBe('2 services')
+    expect(menu.runAll.summary).toBe('Docker 1 of 2 and 1 command')
+  })
+
+  it('says how much of Docker Run all starts', () => {
+    expect(runAllSummary({ on: 6, total: 6 }, 3)).toBe('Docker and 3 commands')
+    expect(runAllSummary({ on: 4, total: 6 }, 3)).toBe('Docker 4 of 6 and 3 commands')
+    expect(runAllSummary({ on: 4, total: 6 }, 0)).toBe('Docker 4 of 6')
+    expect(runAllSummary({ on: 0, total: 6 }, 2)).toBe('2 commands')
   })
 })
