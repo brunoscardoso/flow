@@ -114,6 +114,7 @@ import {
   separateStepMenu,
   serializeGrouped,
   stepKeyOfTerminal,
+  stepTakesGroup,
   type GroupFilter,
   type GroupLayout,
   type GroupSelection,
@@ -1042,6 +1043,7 @@ export function createTerminalPanel(panel: FlPanel, api: FlowApi): TerminalPanel
    */
   function renderPanes(): void {
     layout = pruneLayout(layout, new Set(tabs.keys()))
+    if (stepTakesGroup(groupShown, activeId, grouped ? currentGroup() : null)) groupShown = true
     // The grouped Launchpad tab on screen: its body holds the step panes, and
     // the split row shows nothing.
     const group = groupShown ? currentGroup() : null

@@ -75,6 +75,8 @@ export interface ReadableComposeService {
   unresolvedPorts: string[]
   /** The profiles it starts with; empty when it starts without one. */
   profiles: string[]
+  /** Its own `init:` setting; null when the file leaves it unset. */
+  init: boolean | null
 }
 
 export interface UnreadableComposeService {
@@ -733,7 +735,17 @@ function describeService(name: string, body: YNode): ComposeService {
     ports,
     unresolvedPorts,
     profiles: profilesOf(entry(body, 'profiles')),
+    init: booleanOf(scalar(entry(body, 'init'))),
   }
+}
+
+/** A YAML boolean as Compose reads it; null when unset or not a boolean. */
+function booleanOf(value: string | null): boolean | null {
+  if (value === null) return null
+  const lower = value.trim().toLowerCase()
+  if (lower === 'true' || lower === 'yes' || lower === 'on') return true
+  if (lower === 'false' || lower === 'no' || lower === 'off') return false
+  return null
 }
 
 /**

@@ -41,6 +41,7 @@ export const DEV_SETUP_CHECKLIST = [
   "When the base file sets a production mode (NODE_ENV=production or similar), set development for the services that now run a dev server.",
   'When a kept volume can hold output of an earlier production build, clear it at the start of the command, keeping any cache folder.',
   'Write every dollar sign in a command as $$, so Compose does not read it as one of its variables.',
+  'Skip install and generate steps when what they read has not changed since the last start: keep a hash of the lockfile (or schema) in the kept dependency volume and compare it first. A restart should only start the server.',
   "Write every host path and build context with ${FLOW_CHECKOUT} in front (${FLOW_CHECKOUT} alone for the project's top folder), so each one points at this conversation's copy of the project.",
   'Mount a credentials folder read-write when a tool inside the container refreshes its sign-in there.',
 ] as const

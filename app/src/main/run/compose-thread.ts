@@ -137,7 +137,7 @@ export interface OverrideBind {
 
 /** The override, shaped like the Compose file it is merged onto. */
 export interface ComposeOverride {
-  services: Record<string, { labels: Record<string, string>; volumes?: OverrideBind[] }>
+  services: Record<string, { labels: Record<string, string>; init?: true; volumes?: OverrideBind[] }>
   volumes: Record<string, { name: string; labels: Record<string, string> }>
 }
 
@@ -298,6 +298,12 @@ export function threadComposeOverride(input: ThreadComposeInput): ThreadComposeP
   }
 
   for (const service of readable) {
+    // A small init process runs first and passes the stop signal on. Without
+    // it a shell or a program that runs first ignores the signal, and Docker
+    // waits its full 10 seconds before killing it, on every restart and every
+    // Stop. Measured on a real six-service project: re-creating took 22 s,
+    // all of it those waits. A service that sets init itself keeps its choice.
+    if (service.init === null) override.services[service.name]!.init = true
     const binds: OverrideBind[] = []
     for (const bind of service.binds) {
       const at = { service: service.name, source: bind.source, target: bind.target }
@@ -390,6 +396,7 @@ export function serializeComposeOverride(override: ComposeOverride): string {
       const service = override.services[name]!
       out.push(`  ${quote(name)}:`)
       out.push(...labelLines(service.labels, '    '))
+      if (service.init === true) out.push('    init: true')
       if (service.volumes !== undefined && service.volumes.length > 0) {
         out.push('    volumes:')
         for (const bind of service.volumes) {

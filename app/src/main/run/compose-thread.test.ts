@@ -128,7 +128,31 @@ describe('threadComposeOverride', () => {
       redisdata: { name: 'flow-shop-3f2a9c1e77b0-redisdata', labels: plan.volumes[1]!.labels },
     })
     expect(Object.keys(plan.override.services)).toEqual(['web', 'db', 'cache', 'tools'])
-    expect(plan.override.services.db).toEqual({ labels: { [LABEL_THREAD]: THREAD, [LABEL_PROJECT]: 'shop' } })
+    expect(plan.override.services.db).toEqual({ labels: { [LABEL_THREAD]: THREAD, [LABEL_PROJECT]: 'shop' }, init: true })
+  })
+
+  it('runs an init process first in every service that leaves init unset, so a stop never waits out its timeout', () => {
+    const project = describeCompose(
+      [
+        'services:',
+        '  api:',
+        '    image: api',
+        '    command: sh -c "migrate && serve"',
+        '  worker:',
+        '    image: worker',
+        '    init: false',
+        '  proxy:',
+        '    image: proxy',
+        '    init: true',
+      ].join('\n'),
+    )
+    const plan = threadComposeOverride({ project, projectSlug: 'shop', threadId: THREAD, checkout: CHECKOUT })
+    // Unset: Flow switches it on. Set either way: the project's choice stands.
+    expect(plan.override.services.api?.init).toBe(true)
+    expect(plan.override.services.worker?.init).toBeUndefined()
+    expect(plan.override.services.proxy?.init).toBeUndefined()
+    expect(serializeComposeOverride(plan.override)).toMatch(/  "?api"?:\n    labels:[\s\S]*?\n    init: true\n/)
+    expect(serializeComposeOverride(plan.override)).not.toMatch(/"?worker"?:\n    labels:\n(?:      .*\n)*    init:/)
   })
 
   it('leaves shared volumes alone and says why', () => {

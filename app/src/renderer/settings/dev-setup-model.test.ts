@@ -18,6 +18,7 @@ describe('the Docker dev setup section', () => {
     expect(prompt).toMatch(/NODE_ENV=production/)
     expect(prompt).toContain('$$')
     expect(prompt).toMatch(/earlier production build/)
+    expect(prompt).toMatch(/hash of the lockfile/)
     expect(prompt).toContain(CHECKOUT_TOKEN)
   })
 

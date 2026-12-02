@@ -250,6 +250,7 @@ export const DOCKER_DEV_SETUP_DESCRIPTION =
   'and a command that reloads on change (a dev server instead of a production build). ' +
   'Keep dependency folders such as node_modules in an unnamed volume (- /app/node_modules). ' +
   "Use the project's own dev script rather than the bare framework command, set development mode where the base file sets production, " +
+  'skip install and generate steps when the lockfile has not changed since the last start (keep its hash in the kept dependency volume), ' +
   'and write a dollar sign in a command as $$. ' +
   "Carry over what the project's own opt-in overlays for local or worktree runs change (dev Dockerfiles, credential mounts, " +
   'environment values the base file empties), without their container names, ports or memory limits. ' +

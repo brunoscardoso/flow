@@ -66,6 +66,7 @@ import {
   type ThreadPublishedPort,
 } from './compose-thread'
 import { listThreadContainers, listThreadVolumes, liveThread, type OverrideFiles } from './compose-thread-store'
+import { StepTimer } from '../ipc/step-timer'
 import { dockerAvailability, openDockerDesktop, type DockerRunner, type OpenDockerResult } from './docker-runner'
 import { databaseAddressesFrom, guardMigration } from './migration-guard'
 import type { DataCommands, DetectedCommand } from './run-suggest'
@@ -86,7 +87,7 @@ export const EARLY_EXIT_LINES = 20
 // ─── sentences ───────────────────────────────────────────────────────────────
 
 export const DOCKER_SENTENCE = {
-  preparing: "Getting this conversation's services ready. The first start builds them and can take several minutes.",
+  preparing: "Getting this conversation's services ready.",
   building: 'Building its image. The first build can take several minutes.',
   waitsForImages: 'Starts once the images it needs are built.',
   waitingReady: 'Started. Waiting for it to report that it is ready.',
@@ -983,12 +984,29 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
     }
   }
 
-  async function prepareNow({ threadId, groups, beforeStop, onBuild, onBuildProgress, onEarlyStart, rebuild }: Parameters<RunDockerPort['prepare']>[0]): Promise<DockerPrepareResult> {
+  /**
+   * One line in the slow log per start, naming how long each step took, so a
+   * slow start can be read instead of guessed (the timer writes nothing for a
+   * fast one, and nothing at all where no log is set up, as in tests).
+   */
+  async function prepareNow(input: Parameters<RunDockerPort['prepare']>[0]): Promise<DockerPrepareResult> {
+    const timer = new StepTimer('docker start')
+    try {
+      return await prepareSteps(input, timer)
+    } finally {
+      timer.recordIfSlow()
+    }
+  }
+
+  async function prepareSteps(
+    { threadId, groups, beforeStop, onBuild, onBuildProgress, onEarlyStart, rebuild }: Parameters<RunDockerPort['prepare']>[0],
+    timer: StepTimer,
+  ): Promise<DockerPrepareResult> {
       const clash = publishedPortClash(groups.map((entry) => ({ projectName: entry.group.projectName, publishedPorts: entry.plan.publishedPorts })))
       if (clash !== null) {
         return { ok: false, kind: 'port-clash', detail: portClashSentence(clash.first, clash.second, clash.port), offerOpenDocker: false }
       }
-      const available = await dockerAvailability(runner)
+      const available = await timer.step('docker answers', () => dockerAvailability(runner))
       if (!available.available) {
         return { ok: false, kind: 'docker-unavailable', detail: available.detail, offerOpenDocker: available.reason === 'not-running' }
       }
@@ -997,7 +1015,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
       const live = new Set<string>()
       for (const entry of groups) {
         try {
-          const answer = await liveThread(runner, slugOf(entry.group.projectRoot))
+          const answer = await timer.step('whose services run', () => liveThread(runner, slugOf(entry.group.projectRoot)))
           if (answer.ok && answer.threadId !== null && answer.threadId !== threadId) live.add(answer.threadId)
         } catch {
           // unreadable: the create below recreates the containers anyway
@@ -1006,7 +1024,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
       const projects = new Map<string, DockerProjectOutcome>()
       for (const other of live) {
         beforeStop(other)
-        if (!(await stopThread(other))) {
+        if (!(await timer.step('stop the other conversation', () => stopThread(other)))) {
           for (const entry of groups) projects.set(entry.group.projectRoot, { ok: false, detail: DOCKER_SENTENCE.stopFailed })
           return { ok: true, projects }
         }
@@ -1016,7 +1034,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
         const { group, plan, target } = entry
         let newVolumes = false
         try {
-          const existing = await listThreadVolumes(runner, slugOf(group.projectRoot), threadId, { sizes: false })
+          const existing = await timer.step('list volumes', () => listThreadVolumes(runner, slugOf(group.projectRoot), threadId, { sizes: false }))
           if (existing.ok) {
             const names = new Set(existing.items.map((item) => item.name))
             newVolumes = plan.volumes.some((volume) => !names.has(volume.name))
@@ -1037,10 +1055,12 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
         const leftOut: Record<string, string> = {}
         let config: string | null = null
         try {
-          const read = await runner.run([...composeBaseArgs(target), 'config', '--format', 'json'], {
-            cwd: target.checkout,
-            timeoutMs: DOCKER_STOP_TIMEOUT_MS,
-          })
+          const read = await timer.step('read the Compose file', () =>
+            runner.run([...composeBaseArgs(target), 'config', '--format', 'json'], {
+              cwd: target.checkout,
+              timeoutMs: DOCKER_STOP_TIMEOUT_MS,
+            }),
+          )
           if (read.ok) config = read.stdout
         } catch {
           config = null
@@ -1062,7 +1082,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
           // A rebuild looks the keys up (to keep the new images under them) but reuses nothing.
           const reads = { git: deps.git, readFile: (path: string) => deps.fs.readFile(path) }
           const slug = slugOf(group.projectRoot)
-          await Promise.all(
+          await timer.step('find built images', () => Promise.all(
             buildable.map(async (service) => {
               const key = await imageKeyOf(config!, service, reads)
               if (key === null) return
@@ -1071,7 +1091,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
               if (rebuild === true || !(await imageExists(runner, ref))) return
               if (await tagImage(runner, ref, composeImageName(config!, target.projectName, service))) reused.add(service)
             }),
-          )
+          ))
         }
         const toBuild = buildable === null ? null : buildable.filter((service) => !reused.has(service))
         let firstBuildFailure: string | null = null
@@ -1082,7 +1102,9 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
         const earlyTask = async (): Promise<void> => {
           if (early.length === 0) return
           try {
-            const created = await runner.run(composeCreateArgs(target, early), { cwd: target.checkout, timeoutMs: DOCKER_CREATE_TIMEOUT_MS, ...callEnv })
+            const created = await timer.step('create what needs no build', () =>
+              runner.run(composeCreateArgs(target, early), { cwd: target.checkout, timeoutMs: DOCKER_CREATE_TIMEOUT_MS, ...callEnv }),
+            )
             if (!created.ok) return
             earlyCreated = early
             onEarlyStart?.(group.projectRoot, early)
@@ -1094,14 +1116,14 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
           const builds = toBuild.map(async (service) => {
               onBuild?.(group.projectRoot, service, true)
               try {
-                const built = await runner.run([...composeBaseArgs(target), 'build', ...(rebuild === true ? ['--pull'] : []), service], {
+                const built = await timer.step(`build ${service}`, () => runner.run([...composeBaseArgs(target), 'build', ...(rebuild === true ? ['--pull'] : []), service], {
                   cwd: target.checkout,
                   timeoutMs: DOCKER_CREATE_TIMEOUT_MS,
                   ...callEnv,
                   ...(onBuildProgress === undefined
                     ? {}
                     : { onOutput: buildProgressReader((progress) => onBuildProgress(group.projectRoot, service, progress)) }),
-                })
+                }))
                 const ref = keyed.get(service)
                 if (built.ok && ref !== undefined && config !== null) {
                   // Kept under its key, so the next start with this code reuses it.
@@ -1135,11 +1157,13 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
         // The create is the safety net: what it still fails to build is left
         // out the same way. One more try per image left out, never more.
         while (failure === null && remaining.length > 0) {
-          const created = await runner.run(composeCreateArgs(target, remaining, { noDeps: startedSome }), {
-            cwd: target.checkout,
-            timeoutMs: DOCKER_CREATE_TIMEOUT_MS,
-            ...callEnv,
-          })
+          const created = await timer.step('create the services', () =>
+            runner.run(composeCreateArgs(target, remaining, { noDeps: startedSome }), {
+              cwd: target.checkout,
+              timeoutMs: DOCKER_CREATE_TIMEOUT_MS,
+              ...callEnv,
+            }),
+          )
           if (created.ok) break
           const output = withoutSecrets(`${created.stdout}\n${created.stderr}`, loginEnv)
           const detail = createFailureDetail(output)
