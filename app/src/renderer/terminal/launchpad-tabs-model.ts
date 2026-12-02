@@ -152,6 +152,18 @@ export function planStrip<T>(
   return out
 }
 
+/**
+ * Whether the group tab takes the screen because the terminal on screen is one
+ * of its steps. A step is never shown on its own while steps are grouped. On a
+ * switch back to a conversation its terminals reappear before its Run state
+ * does, so the first live terminal (a step) was activated as a plain tab, and
+ * the group that arrived a moment later never took the screen back.
+ */
+export function stepTakesGroup(groupShown: boolean, activeId: string | null, group: { steps: ReadonlyArray<{ terminalId?: string | null }> } | null): boolean {
+  if (groupShown || activeId === null || group === null) return false
+  return group.steps.some((step) => step.terminalId === activeId)
+}
+
 export interface GroupTabFace {
   /** The state, not the name: "3 of 4 running" (the header button already says Launchpad). */
   label: string

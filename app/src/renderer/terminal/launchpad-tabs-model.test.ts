@@ -24,6 +24,7 @@ import {
   stepStateText,
   stepTone,
   subBar,
+  stepTakesGroup,
 } from './launchpad-tabs-model'
 
 const APP = '/work/lumen-app'
@@ -387,5 +388,20 @@ describe('the group tab dots', () => {
   it('the tab face carries at most three', () => {
     const steps = Array.from({ length: 9 }, (_, index) => step(`s${index}`, 'idle'))
     expect(groupTabFace(steps).dots).toHaveLength(3)
+  })
+})
+
+describe('a step shown on its own while grouped', () => {
+  const group = { steps: [{ terminalId: 't-db' }, { terminalId: 't-web' }, { terminalId: null }] }
+
+  it('hands the screen to the group: a switch back activates a step before the group exists', () => {
+    expect(stepTakesGroup(false, 't-db', group)).toBe(true)
+  })
+
+  it('leaves a plain shell, the group already on screen, and no group alone', () => {
+    expect(stepTakesGroup(false, 't-shell', group)).toBe(false)
+    expect(stepTakesGroup(true, 't-db', group)).toBe(false)
+    expect(stepTakesGroup(false, 't-db', null)).toBe(false)
+    expect(stepTakesGroup(false, null, group)).toBe(false)
   })
 })

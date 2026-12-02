@@ -29,7 +29,7 @@ const ROOT = '/repos/shop'
 const SCOPE: RunScope = { rootPath: ROOT, threadId: 't1' }
 
 async function flush(): Promise<void> {
-  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  for (let i = 0; i < 40; i += 1) await Promise.resolve()
 }
 
 class FakeTerminals implements RunTerminalPort {
