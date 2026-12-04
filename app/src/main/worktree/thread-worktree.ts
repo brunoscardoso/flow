@@ -48,6 +48,7 @@ import type {
   WorktreeStart,
 } from '../../shared/ipc-contract'
 import { existsSync } from 'node:fs'
+import type { WorktreePlacement } from '../store/thread-store'
 import { countLosableChanges } from './losable-work'
 import { join } from 'node:path'
 import { isValidRefName, threadBranchName } from '../../shared/thread-branch'
@@ -121,6 +122,10 @@ export interface ThreadWorktreeDeps {
         baseMayBeBehind?: boolean
       } | null,
     ): void
+    /** Where a person said this conversation works — the gate on cutting a checkout. */
+    getWorktreePlacement(threadId: string): WorktreePlacement | null
+    /** The only writer of that answer. */
+    setWorktreePlacement(threadId: string, placement: WorktreePlacement): void
     appendMessage(threadId: string, role: 'system', content: string): unknown
     /**
      * Whether this thread already carries this exact system row.
@@ -508,6 +513,41 @@ export interface AttachedWorktreeResult {
 export function automaticWorktree(thread: { originLoop?: string | null }): boolean {
   const loop = thread.originLoop ?? null
   return typeof loop === 'string' && loop.trim() !== ''
+}
+
+/** True when THIS call states a choice of a checkout of its own. */
+export function choosesOwnCheckout(options: PrepareOptions): boolean {
+  return (
+    options.requested === true ||
+    options.worktree === 'own' ||
+    options.start !== undefined ||
+    options.branch !== undefined ||
+    options.worktreeName !== undefined
+  )
+}
+
+/**
+ * May a checkout be cut for this thread?
+ *
+ * A CHECKOUT IS CUT ONLY WHEN SOMEBODY CHOSE ONE. The composer settles the
+ * worktree before every send with nothing but the thread id, and main could
+ * not tell "nobody chose a checkout" from "it has not been cut yet" — so a
+ * conversation started with the switch off ran its first turn in the project
+ * folder and its SECOND turn in a fresh checkout of the base branch, away from
+ * the branch and the uncommitted merge the person was working on (2026-12-04).
+ * A choice is: this call naming one, an earlier call having named one (the
+ * stored placement), a loop driving the thread, or a checkout already on
+ * record (a thread from before the placement was stored).
+ */
+export function mayCutCheckout(
+  thread: Pick<WorktreeThread, 'worktreePath' | 'originLoop'>,
+  placement: WorktreePlacement | null,
+  options: PrepareOptions,
+): boolean {
+  if (choosesOwnCheckout(options)) return true
+  if (automaticWorktree(thread)) return true
+  if (thread.worktreePath !== null) return true
+  return placement === 'own'
 }
 
 /**
@@ -902,7 +942,15 @@ export class ThreadWorktreeService {
             'A conversation working in your project folder uses the branch that folder is on. Give it a copy of its own to put the work on another branch.',
         }
       }
+      if (thread.worktreePath === null) this.deps.threadStore.setWorktreePlacement(threadId, 'project')
       return { status: 'in-project' }
+    }
+    const placement = this.deps.threadStore.getWorktreePlacement(threadId)
+    if (!mayCutCheckout(thread, placement, options)) return { status: 'in-project' }
+    // Remembered BEFORE the cut, so a cut that fails is retried on the next
+    // send rather than forgotten.
+    if (choosesOwnCheckout(options) && placement !== 'own') {
+      this.deps.threadStore.setWorktreePlacement(threadId, 'own')
     }
     if (thread.worktreePath !== null) {
       // RECORDED IS NOT THE SAME AS PRESENT. This answered `ready` from the

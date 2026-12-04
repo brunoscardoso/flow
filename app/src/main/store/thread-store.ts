@@ -24,6 +24,9 @@ export type { SubtaskRecord, SubtaskState }
 
 export type ThreadStatus = 'idle' | 'working' | 'needs-decision' | 'blocked' | 'done' | 'failed'
 export type MessageRole = 'user' | 'assistant' | 'system'
+
+/** Where a person said a conversation works: a checkout of its own, or the project's folder. */
+export type WorktreePlacement = 'own' | 'project'
 /** Mirrors the contract's ToolCallStatus — `interrupted` is a deliberate stop,
  *  never a failure (#1217). */
 export type ToolCallStatus =
@@ -1490,6 +1493,32 @@ export class ThreadStore extends EventEmitter {
     const result = this.db.prepare('UPDATE threads SET run_tweaks = ? WHERE id = ?').run(value, threadId)
     if (result.changes === 0) {
       throw new Error(`[ThreadStore] Cannot set Run tweaks for unknown thread: ${threadId}`)
+    }
+  }
+
+  /**
+   * Where a person said this conversation works (migration v44): 'own',
+   * 'project', or null when nobody chose a checkout — which the worktree
+   * service reads exactly like 'project'. An unknown thread reads as null.
+   */
+  getWorktreePlacement(threadId: string): WorktreePlacement | null {
+    const row = this.db
+      .prepare('SELECT worktree_placement FROM threads WHERE id = ?')
+      .get(threadId) as { worktree_placement: string | null } | undefined
+    const value = row?.worktree_placement ?? null
+    return value === 'own' || value === 'project' ? value : null
+  }
+
+  /**
+   * THE ONLY WRITER of `threads.worktree_placement`. Bookkeeping, not
+   * activity: `updated_at` is left alone and nothing is broadcast.
+   */
+  setWorktreePlacement(threadId: string, placement: WorktreePlacement): void {
+    const result = this.db
+      .prepare('UPDATE threads SET worktree_placement = ? WHERE id = ?')
+      .run(placement, threadId)
+    if (result.changes === 0) {
+      throw new Error(`[ThreadStore] Cannot set the placement of unknown thread: ${threadId}`)
     }
   }
 

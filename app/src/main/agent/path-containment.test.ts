@@ -1,3 +1,5 @@
+import { homedir, tmpdir } from 'node:os'
+import { existsSync } from 'node:fs'
 import {
   bashCommand,
   bashContainmentCheck,
@@ -5,6 +7,7 @@ import {
   bashReadTargets,
   bashWriteEscapesRoots,
   commandHeads,
+  expandLeadingVariable,
   containmentCheck,
   editEscapesRoots,
   editFilePath,
@@ -1043,5 +1046,182 @@ describe("the project guard still owns a Workspace's other folders (2026-10-08)"
         'darwin',
       ).deny,
     ).toBe(false)
+  })
+})
+
+// ── A merge in the project folder, refused five times (2026-12-04) ──────────
+//
+// The exact commands a session ran while resolving a merge in `core`, each
+// refused as "writes outside this thread's projects" although none left it.
+// Replayed through the real check: `tr / _` named `/`, awk patterns named
+// `/^<<<<<<<` and `/-`, and `../theirs` was resolved from the project root
+// instead of from the folder the command had `cd`'d into.
+describe('a merge inside the project is not an escape (2026-12-04)', () => {
+  const CORE = '/Users/me/Intapp/core'
+  const APP = '/Users/me/Intapp/jupiter-app'
+  const roots = [CORE, APP]
+  // As the session hook calls it, with an `exists`: a read of a path that is
+  // not there is allowed, and a `cd` is followed only into a folder that is.
+  // These fixture folders are taken to exist, except anything named `nope`.
+  const exists = (abs: string): boolean => (abs.startsWith('/Users/me/') ? !abs.includes('nope') : existsSync(abs))
+  const denied = (command: string): boolean =>
+    bashContainmentCheck({ command }, roots, 'darwin', { exists }).deny
+
+  it.each([
+    [
+      'a re-merge into a scratch folder under .git, with `tr / _`',
+      `cd ${CORE}; B=$(git rev-parse 5cc1b14223^2); T=${CORE}/.git/remerge-tmp; rm -rf $T; mkdir -p $T; ` +
+        'for f in $(git diff --name-only --diff-filter=U); do d=$T/$(echo $f | tr / _); ' +
+        'git show HEAD:$f > $d.ours 2>/dev/null; cp $d.ours $d.res; ' +
+        'git merge-file -L ours -L base -L theirs $d.res $d.base $d.theirs; done',
+    ],
+    [
+      'relative `..` paths after two `cd`s, and an awk string "/-"',
+      `cd ${CORE}/.git/remerge-tmp && rm -rf res && cp -R ours res && cd res && ` +
+        "for f in $(find . -type f | sed 's|^\\./||' | sort); do " +
+        'git merge-file -L ours -L base -L theirs $f ../base/$f ../theirs/$f; ' +
+        'if cmp -s $f ../theirs/$f; then s="=theirs"; else ' +
+        `s="mixed +$(git diff --no-index --numstat ../theirs/$f $f | awk '{print $1"/-"$2}')"; fi; echo "$s"; done`,
+    ],
+    [
+      'awk patterns that start with a slash',
+      "git cat-file -p abc | awk '{l[NR]=$0} END{for(n=1;n<=NR;n++){ if(l[n] ~ /^<<<<<<< ours/) s=n; " +
+        "if(l[n] ~ /^>>>>>>> theirs/){ print n }}}'",
+    ],
+  ])('allows %s', (_name, command) => {
+    expect(denied(command)).toBe(false)
+  })
+
+  it.each([
+    ['a redirect outside', 'echo x > /etc/x'],
+    ['a copy into another folder', 'cp x /Users/other/x'],
+    ['a climb out after cd', `cd ${CORE} && rm -rf ../../x`],
+    ['a cd out of the project, then a relative write', 'cd /etc && touch passwd'],
+    ['a cd out of the project, then a climb', 'cd /tmp && rm -rf ../x'],
+    ['tr with its output redirected outside', 'echo a | tr a b > /etc/x'],
+    ['a quoted absolute path', `python3 -c "open('/Users/other/e','w')"`],
+    ['a bare root', 'rm -rf /'],
+  ])('still denies %s', (_name, command) => {
+    expect(denied(command)).toBe(true)
+  })
+
+  it('ignores a cd that runs in a subshell, a pipeline or the background', () => {
+    // `../../x` from CORE/a/b is CORE/x (inside); from CORE it is outside.
+    // The positive half first (#28): a plain `cd` moves the shell, so it passes.
+    const deep = `${CORE}/a/b`
+    expect(denied(`cd ${deep}; touch ../../x`)).toBe(false)
+    // None of these moves the shell that runs `touch`, so it climbs out of CORE.
+    expect(denied(`(cd ${deep}); touch ../../x`)).toBe(true)
+    expect(denied(`cd ${deep} | cat; touch ../../x`)).toBe(true)
+    expect(denied(`cd ${deep} & touch ../../x`)).toBe(true)
+  })
+
+  it('does not follow a cd into a folder that is not there — it fails, and the shell stays put', () => {
+    // Positive half first (#28): the same climb after a cd into a real folder passes.
+    expect(denied(`cd ${CORE}/a/b; touch ../../x`)).toBe(false)
+    expect(denied(`cd ${CORE}/a/nope; touch ../../x`)).toBe(true)
+  })
+
+  it('follows no cd at all for a caller that cannot look on disk', () => {
+    expect(bashWriteEscapesRoots(`cd ${CORE}/a/b; touch ../../x`, roots, 'darwin')).toBe(true)
+    expect(bashWriteEscapesRoots(`cd ${CORE}/a/b; touch ../../x`, roots, 'darwin', () => true)).toBe(false)
+  })
+
+  it('goes back to the project root after a cd it cannot follow', () => {
+    expect(denied(`cd ${CORE}/sub && cd $DIR && touch ../x`)).toBe(true)
+  })
+})
+
+// ── A variable is expanded when its value is known (2026-12-04) ─────────────
+//
+// `echo x > $HOME/x` was allowed: `$HOME` was read as a folder NAME inside the
+// project. Known values — the session's HOME, TMPDIR and PWD, and assignments
+// earlier in the same command — are now expanded before the check.
+describe('variables in shell commands', () => {
+  const CORE = '/Users/me/Intapp/core'
+  const roots = [CORE]
+  const exists = (abs: string): boolean => (abs.startsWith('/Users/me/') ? !abs.includes('nope') : existsSync(abs))
+  const denied = (command: string): boolean => bashContainmentCheck({ command }, roots, 'darwin', { exists }).deny
+
+  it('expands $NAME and ${NAME}, and leaves an unknown one alone', () => {
+    const vars = new Map([['T', '/x/y']])
+    expect(expandLeadingVariable('$T/z', vars)).toBe('/x/y/z')
+    expect(expandLeadingVariable('${T}.ours', vars)).toBe('/x/y.ours')
+    expect(expandLeadingVariable('$TT/z', vars)).toBe('$TT/z')
+    expect(expandLeadingVariable('a/$T', vars)).toBe('a/$T')
+  })
+
+  it.each([
+    ['a redirect into $HOME (the reported gap)', 'echo x > $HOME/x'],
+    ['the same with braces', 'echo x > ${HOME}/x'],
+    ['a copy into a double-quoted $HOME', 'cp notes.txt "$HOME/notes.txt"'],
+    ['removing $HOME itself', 'rm -rf "$HOME"'],
+    ['a variable assigned outside, then written', 'T=/etc; touch $T/x'],
+    ['an exported one', 'export T=/Users/other && cp a $T/a'],
+    ['a chain of assignments', 'A=/Users/other; B=$A/deep; echo x > $B/f'],
+    ['a cd to a variable that names somewhere else', 'D=/Users/other; cd $D; touch x'],
+    ['a read of a file under $HOME', `cat $HOME/.zshrc`],
+  ])('denies %s', (_name, command) => {
+    expect(denied(command)).toBe(true)
+  })
+
+  it.each([
+    ['a scratch folder under $TMPDIR', 'T=$TMPDIR/remerge; rm -rf $T; mkdir -p $T; echo x > $T/a'],
+    ['a scratch folder inside the project', `T=${CORE}/.git/remerge-tmp; rm -rf $T; mkdir -p $T; cp a $T/a`],
+    ['a loop variable, whose value is a name', 'for f in a.ts b.ts; do cp $f out/$f; done'],
+    ['$PWD after a cd inside the project', `cd ${CORE}/sub && cp a $PWD/b`],
+    ['single quotes, which do not expand', `echo '$HOME/x is a path' > notes.txt`],
+  ])('allows %s', (_name, command) => {
+    expect(denied(command)).toBe(false)
+  })
+
+  it('forgets an assignment made in a subshell or a pipeline', () => {
+    // Positive half first (#28): made in this shell, it is followed and denied.
+    expect(denied('T=/etc; touch $T/x')).toBe(true)
+    // Made in a subshell, it is gone at `)` — `$T` is unknown again, a name.
+    expect(denied('(T=/etc); touch $T/x')).toBe(false)
+  })
+
+  it('reads the real home and temp folders', () => {
+    // Guards the fixtures above against a machine where these coincide.
+    expect(homedir().startsWith(CORE)).toBe(false)
+    expect(tmpdir()).not.toBe('')
+  })
+})
+
+// ── What expanding variables must NOT refuse (replayed history, 2026-12-04) ─
+//
+// Expanding `$HOME` first refused 184 commands that had run fine, out of
+// 53,227 replayed from a real profile. Each shape below is one of them.
+describe('variables: the ordinary commands still run', () => {
+  const CORE = '/Users/me/Intapp/core'
+  const CONFIG = '/Users/me/.flow/accounts/a1'
+  const roots = [CORE]
+  const exists = (abs: string): boolean => (abs.startsWith('/Users/me/') ? !abs.includes('nope') : existsSync(abs))
+  const check = (command: string) =>
+    bashContainmentCheck({ command }, roots, 'darwin', { exists, sessionConfigDir: CONFIG })
+
+  it.each([
+    ['finding node under ~/.nvm', 'ls -d $HOME/.nvm/versions/node/*/bin | tail -1'],
+    ['putting a toolchain on PATH', 'export PATH="$HOME/.nvm/versions/node/v22.16.0/bin:$PATH" && npm test'],
+    ['a prefix assignment', 'PATH="$HOME/.local/bin:$PATH" uv run ruff check .'],
+    ['running a program held in a variable', 'NODE=$HOME/.nvm/versions/node/v22.16.0/bin/node; $NODE --version'],
+    ['…behind `time`', 'NODE=$HOME/.nvm/versions/node/v22.16.0/bin/node; ( time $NODE x.js > out.txt )'],
+    ['reading the session\'s own saved output with sed', `F=${CONFIG}/projects/p/s1/tool-results/b1.txt; sed -n 30,90p $F`],
+    ['a substitution that is part of a quoted word', 'cat > "$(pwd)/.git-askpass.sh" <<\'EOF\'\necho x\nEOF'],
+    ['tr inside a quoted substitution', 'A=$TMPDIR/m; d="$A/$(echo "$f" | tr / _)"; mkdir -p "$d"'],
+    ['a grep pattern with | inside quotes', 'grep -rn -iE "name: [\'/]?Members|heading" e2e/tests/'],
+    ['a grep pattern with an escaped quote', 'grep -n "A\\|@router.post(\\"/{id}/x" app/views.py'],
+    ['a sed expression in single quotes', "sed -i '' 's/expect(row\\.buttons)/expect(buttonsOf(row))/' a.ts"],
+    ['an echo of a quoted ellipsis', 'sed -n 1,5p a.ts; echo "..."; sed -n 9,12p a.ts'],
+  ])('allows %s', (_name, command) => {
+    expect(check(command).deny).toBe(false)
+  })
+
+  it('names the real file, not a piece of the grep pattern, when a grep does escape', () => {
+    const command = `grep -n "A\\|@router.post(\\"/{id}/x" /Users/me/other/views.py`
+    const result = check(command)
+    expect(result.deny).toBe(true)
+    expect(result.reason).toContain('/Users/me/other/views.py')
   })
 })
