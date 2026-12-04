@@ -150,6 +150,23 @@ function harness(options: { trusted?: boolean } = {}) {
         return { ok: true, status: { state: 'review', lastSyncedAt: null, detail: null, asks: [], reviews: [] } }
       },
     },
+    signIn: {
+      options: async (slug) => {
+        received.push({ signInOptions: slug })
+        return { host: 'azure', browser: 'available' }
+      },
+      withToken: async (slug, token) => {
+        received.push({ signInToken: { slug, length: token.length } })
+        return { ok: false, detail: 'x' }
+      },
+      withBrowser: async (slug) => {
+        received.push({ signInBrowser: slug })
+        return { ok: false, detail: 'x' }
+      },
+      cancel: (slug) => {
+        received.push({ cancelSignIn: slug })
+      },
+    },
     remote: {
       hostTools: async () => {
         received.push({ hostTools: true })
@@ -335,6 +352,23 @@ describe('workspaces channels', () => {
     await expect(h.call('workspaces:resolve', { slug: 'acme', path: 'a.md', take: 'text' })).rejects.toThrow(/text must be/)
     await expect(h.call('workspaces:syncNow', { slug: 7 })).rejects.toThrow(/slug/)
     await expect(harness({ trusted: false }).call('workspaces:syncNow', { slug: 'acme' })).rejects.toThrow(/not available here/)
+  })
+
+  it('the sign-in channels take a slug and a bounded token, and pass on nothing else', async () => {
+    const h = harness()
+    await h.call('workspaces:signInOptions', { slug: 'acme' })
+    await h.call('workspaces:signInToken', { slug: 'acme', token: 'abcdefghijklmnopqrstuvwxyz', extra: '/etc/passwd' })
+    await h.call('workspaces:signInBrowser', { slug: 'acme' })
+    await h.call('workspaces:cancelSignIn', { slug: 'acme' })
+    expect(h.received).toEqual([
+      { signInOptions: 'acme' },
+      { signInToken: { slug: 'acme', length: 26 } },
+      { signInBrowser: 'acme' },
+      { cancelSignIn: 'acme' },
+    ])
+    await expect(h.call('workspaces:signInToken', { slug: 'acme', token: 7 })).rejects.toThrow(/token must be/)
+    await expect(h.call('workspaces:signInToken', { slug: 'acme', token: 'x'.repeat(5000) })).rejects.toThrow(/token must be/)
+    await expect(harness({ trusted: false }).call('workspaces:signInToken', { slug: 'acme', token: 'abc' })).rejects.toThrow(/not available here/)
   })
 
   it('the review channels rebuild their request field by field: ids, a group or all groups, a reason, and a take or a text — never a path', async () => {

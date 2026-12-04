@@ -152,6 +152,7 @@ import {
 } from './knowledge-classes.js';
 import { WORKSPACE_FALLBACK_BRANCH, switchWorkspaceBranch } from './workspace-branch.js';
 import { parseGitRemote, redactRemote } from './knowledge-migration.js';
+import { isNotSignedIn, signInHostOf, type SignInHost } from './workspace-git-signin.js';
 import {
   applyDecisions,
   applyResolutions,
@@ -385,7 +386,14 @@ export type SyncRejection =
   | { kind: 'access' }
   | { kind: 'author-not-allowed'; email: string | null }
   | { kind: 'pull-request-required' }
-  | { kind: 'declined' };
+  | { kind: 'declined' }
+  /**
+   * Git had no credential to send (or the stored one was not accepted) and the
+   * host's own tool could not sign it in either. Nothing is wrong with the
+   * person's access: a sign-in is missing. `host` names whose sign-in, when
+   * the remote is one Flow knows how to sign in to.
+   */
+  | { kind: 'not-signed-in'; host: SignInHost | null };
 
 export interface TeamRulesReport {
   copied: string[];
@@ -589,13 +597,14 @@ const PULL_REQUEST_POLICY = /TF402455|must use a pull request|must be made throu
  * For a `no-access` failure, name WHAT the remote refused. Policies are checked
  * before access: a refusal a person can act on beats a generic "no access".
  */
-export function classifyRejection(detail: string): SyncRejection {
+export function classifyRejection(detail: string, remote: string | null = null): SyncRejection {
   if (AUTHOR_POLICY.test(detail)) {
     const named = /author email '([^']+)'/i.exec(detail);
     return { kind: 'author-not-allowed', email: named?.[1] ?? null };
   }
   if (PULL_REQUEST_POLICY.test(detail)) return { kind: 'pull-request-required' };
   if (REMOTE_REJECTED.test(detail) && !ACCESS_FAILURE.test(detail)) return { kind: 'declined' };
+  if (isNotSignedIn(detail)) return { kind: 'not-signed-in', host: remote === null ? null : (signInHostOf(remote)?.kind ?? null) };
   return { kind: 'access' };
 }
 
@@ -2537,7 +2546,7 @@ export function syncWorkspace(options: SyncOptions): SyncResult {
 
     const offline = (detail: string): SyncResult => {
       result.state = classifyRemoteFailure(detail);
-      if (result.state === 'no-access') result.rejection = classifyRejection(detail);
+      if (result.state === 'no-access') result.rejection = classifyRejection(detail, remote);
       result.ahead = countRange(git, repo, revParse(git, repo, trackingRef) === null ? 'HEAD' : `${trackingRef}..HEAD`);
       result.detail =
         result.state === 'no-access'

@@ -23,6 +23,7 @@ import { markModalOverlay } from '../modal-overlay'
 import { projectLabel } from '../project-label'
 import type {
   WorkspaceListing,
+  WorkspaceSyncStatus,
   WorkspaceSuggestion,
   WorkspaceSummary,
 } from '../../shared/workspaces-contract'
@@ -32,6 +33,16 @@ import {
   type WorkspaceDialogRequest,
 } from '../threads/workspace-switcher-model'
 import { workspaceScope } from '../threads/workspace-scope'
+import {
+  SIGN_IN_OPEN_BROWSER,
+  SIGN_IN_OR,
+  SIGN_IN_SAVE,
+  SIGN_IN_SAVING,
+  SIGN_IN_TOKEN_LABEL,
+  SIGN_IN_WAITING,
+  signInDialogView,
+  type SignInChoiceView,
+} from './workspace-signin-model'
 import {
   ACTION_FAILED_LINE,
   ADD_OPEN_BODY,
@@ -513,6 +524,149 @@ export function openRenameDialog(slug: string): Promise<boolean> {
       name.input.focus()
       name.input.select()
     })
+  })
+}
+
+// ── Sign in ─────────────────────────────────────────────────────────────────
+
+/**
+ * Sign a Workspace's git in when sync found no credential: the browser
+ * (Azure DevOps through the Azure CLI) or a pasted token. Resolves to the
+ * status of the sync that follows, or null when nothing changed. Closing
+ * while the browser is open stops the waiting.
+ */
+export function openSignInDialog(input: { slug: string; name: string }): Promise<WorkspaceSyncStatus | null> {
+  return new Promise((resolve) => {
+    const api = window.flow.workspaces
+    if (api === undefined) {
+      resolve(null)
+      return
+    }
+    void api
+      .signInOptions({ slug: input.slug })
+      .catch(() => ({ host: null, browser: 'not-offered' as const }))
+      .then((options) => {
+        const view = signInDialogView(options, input.name)
+        const dialog = shell(view.title, view.body, 'sign-in')
+        let result: WorkspaceSyncStatus | null = null
+        let waitingForBrowser = false
+        dialog.onClose(() => {
+          if (waitingForBrowser) void api.cancelSignIn({ slug: input.slug }).catch(() => undefined)
+          resolve(result)
+        })
+        const choices = document.createElement('div')
+        choices.className = 'fl-ws-signin-choices'
+        let tokenInput: HTMLInputElement | null = null
+        let saveButton: HTMLButtonElement | null = null
+        const busy = (on: boolean): void => {
+          for (const button of dialog.dialog.querySelectorAll<HTMLButtonElement>('.fl-ws-signin-choice button')) button.disabled = on
+          if (tokenInput !== null) tokenInput.disabled = on
+          if (!on && saveButton !== null && tokenInput !== null) saveButton.disabled = tokenInput.value.trim() === ''
+        }
+        const finish = (status: WorkspaceSyncStatus): void => {
+          result = status
+          waitingForBrowser = false
+          dialog.close()
+        }
+
+        const signInWithBrowser = async (): Promise<void> => {
+          dialog.message.textContent = ''
+          waitingForBrowser = true
+          choices.hidden = true
+          const waiting = document.createElement('p')
+          waiting.className = 'fl-ws-signin-waiting'
+          const spinner = document.createElement('span')
+          spinner.className = 'fl-ws-signin-spinner'
+          spinner.setAttribute('aria-hidden', 'true')
+          waiting.append(spinner, document.createTextNode(SIGN_IN_WAITING))
+          dialog.content.appendChild(waiting)
+          const answer = await api.signInBrowser({ slug: input.slug }).catch(() => null)
+          waitingForBrowser = false
+          waiting.remove()
+          if (!dialog.overlay.isConnected) return
+          choices.hidden = false
+          if (answer === null) {
+            dialog.message.textContent = ACTION_FAILED_LINE
+            return
+          }
+          if (answer.ok) finish(answer.status)
+          else if (answer.cancelled !== true) dialog.message.textContent = answer.detail
+        }
+
+        const saveToken = async (): Promise<void> => {
+          if (tokenInput === null || saveButton === null || tokenInput.value.trim() === '') return
+          dialog.message.textContent = ''
+          busy(true)
+          saveButton.textContent = SIGN_IN_SAVING
+          const answer = await api.signInToken({ slug: input.slug, token: tokenInput.value }).catch(() => null)
+          if (!dialog.overlay.isConnected) return
+          saveButton.textContent = SIGN_IN_SAVE
+          busy(false)
+          if (answer === null) {
+            dialog.message.textContent = ACTION_FAILED_LINE
+            return
+          }
+          if (answer.ok) {
+            tokenInput.value = ''
+            finish(answer.status)
+            return
+          }
+          dialog.message.textContent = answer.detail
+          tokenInput.focus()
+          tokenInput.select()
+        }
+
+        const choiceBlock = (choice: SignInChoiceView): HTMLElement => {
+          const block = document.createElement('div')
+          block.className = choice.unavailable ? 'fl-ws-signin-choice fl-ws-signin-choice--off' : 'fl-ws-signin-choice'
+          block.dataset['choice'] = choice.kind
+          block.appendChild(paragraph(choice.title, 'fl-ws-signin-choice-title'))
+          block.appendChild(paragraph(choice.description, 'fl-ws-dialog-help'))
+          const row = document.createElement('div')
+          row.className = 'fl-ws-signin-row'
+          if (choice.kind === 'token') {
+            const tokenField = field(`fl-ws-signin-token-${input.slug}`, SIGN_IN_TOKEN_LABEL, '', null)
+            tokenField.input.type = 'password'
+            tokenInput = tokenField.input
+            block.appendChild(tokenField.row)
+            saveButton = actionButton(SIGN_IN_SAVE, choice.primary, () => void saveToken())
+            saveButton.disabled = true
+            tokenField.input.addEventListener('input', () => {
+              dialog.message.textContent = ''
+              if (saveButton !== null) saveButton.disabled = tokenField.input.value.trim() === ''
+            })
+            tokenField.input.addEventListener('keydown', (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                void saveToken()
+              }
+            })
+            row.appendChild(saveButton)
+          } else if (!choice.unavailable) {
+            row.appendChild(actionButton(SIGN_IN_OPEN_BROWSER, choice.primary, () => void signInWithBrowser()))
+          }
+          if (choice.linkText !== null && choice.linkUrl !== null) {
+            const link = document.createElement('a')
+            link.className = 'fl-ws-signin-link'
+            link.href = choice.linkUrl
+            link.target = '_blank'
+            link.rel = 'noopener noreferrer'
+            link.textContent = choice.linkText
+            row.appendChild(link)
+          }
+          if (row.childElementCount > 0) block.appendChild(row)
+          return block
+        }
+
+        view.choices.forEach((choice, index) => {
+          if (index > 0) choices.appendChild(paragraph(SIGN_IN_OR, 'fl-ws-signin-or'))
+          choices.appendChild(choiceBlock(choice))
+        })
+        dialog.content.appendChild(choices)
+        dialog.actions.appendChild(actionButton(CANCEL_LABEL, false, () => dialog.close()))
+        const first = view.choices[0]
+        if (first?.kind === 'token') (tokenInput as HTMLInputElement | null)?.focus()
+      })
   })
 }
 
@@ -1596,6 +1750,26 @@ function injectStyles(): void {
       border: none; background: none; padding: 0 0 0 var(--fl-space-xs); cursor: pointer;
       color: var(--fl-color-accent); font: inherit; text-decoration: underline;
     }
+    .fl-ws-signin-choices { display: flex; flex-direction: column; gap: var(--fl-space-sm); }
+    .fl-ws-signin-choice {
+      display: flex; flex-direction: column; gap: var(--fl-space-xs); min-width: 0;
+      padding: var(--fl-space-sm) var(--fl-space-md);
+      border: var(--fl-border-width) solid var(--fl-color-border); border-radius: var(--fl-radius-md);
+      background: var(--fl-color-surface-raised);
+    }
+    .fl-ws-signin-choice-title { margin: 0; font-size: var(--fl-text-ui-size); font-weight: var(--fl-text-ui-weight-medium); }
+    .fl-ws-signin-choice--off .fl-ws-signin-choice-title { color: var(--fl-color-text-secondary); }
+    .fl-ws-signin-row { display: flex; align-items: center; gap: var(--fl-space-sm); flex-wrap: wrap; }
+    .fl-ws-signin-link { color: var(--fl-color-accent); font-size: var(--fl-text-caption-size); }
+    .fl-ws-signin-or { margin: 0; text-align: center; font-size: var(--fl-text-caption-size); color: var(--fl-color-text-secondary); }
+    .fl-ws-signin-waiting { margin: 0; display: flex; align-items: center; gap: var(--fl-space-sm); font-size: var(--fl-text-ui-size); }
+    .fl-ws-signin-spinner {
+      width: 14px; height: 14px; flex: none; border-radius: 50%;
+      border: 2px solid var(--fl-color-border); border-top-color: var(--fl-color-accent);
+      animation: fl-ws-signin-spin 1s linear infinite;
+    }
+    @keyframes fl-ws-signin-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .fl-ws-signin-spinner { animation: none; } }
     .fl-ws-dialog-actions { display: flex; justify-content: flex-end; gap: var(--fl-space-sm); margin-top: var(--fl-space-xs); }
     .fl-ws-dialog-btn {
       padding: var(--fl-space-xs) var(--fl-space-md); border-radius: var(--fl-radius-md);

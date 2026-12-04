@@ -76,6 +76,7 @@ export function reviewWaits(review: WorkspaceSyncStatus['review']): boolean {
   )
 }
 export const NO_ACCESS_LINE = 'The shared repository did not accept this computer’s git sign-in. Sync waits until it does.'
+export const NOT_SIGNED_IN_LINE = "Flow isn't signed in to the shared repository on this computer. Your knowledge is kept here and syncs after you sign in."
 
 export const PROJECTS_LABEL = 'Projects'
 export const NO_PROJECTS_LINE = 'No projects yet.'
@@ -134,6 +135,8 @@ export interface SyncLineView {
   review?: boolean
   /** The repository holds another Workspace: offer to join it instead. */
   joinInstead?: boolean
+  /** Git has no credential for the shared repository here: offer "Sign in…". */
+  signIn?: boolean
 }
 
 function waitingCount(status: WorkspaceSyncStatus): number {
@@ -185,6 +188,8 @@ function syncLineOf(status: WorkspaceSyncStatus | null, now: number, syncing: bo
         paused: false,
       }
     case 'no-access':
+      // A missing sign-in is amber, not red: nothing is wrong with the access and nothing is lost meanwhile.
+      if (status.cause === 'not-signed-in') return { text: status.detail ?? NOT_SIGNED_IN_LINE, tone: 'warning', canSyncNow: true, paused: false, signIn: true }
       return { text: status.detail ?? NO_ACCESS_LINE, tone: 'error', canSyncNow: true, paused: false }
     case 'error':
       return { text: status.detail ?? 'Sync cannot run right now', tone: 'error', canSyncNow: true, paused: false }

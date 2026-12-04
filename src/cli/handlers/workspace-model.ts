@@ -57,6 +57,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFile } from '../utils/atomic-write.js';
 import { QUIET_CHILD_STDIO } from '../utils/child-stdio.js';
+import { isNotSignedIn, makeSignInFallback, remoteUrlOf } from './workspace-git-signin.js';
 import { createSymlink, getVaultDir, isSymlink, readSymlinkTarget, resolveFlowFolder } from '../utils/files.js';
 import { parseGitRemote, remoteIdentity } from './knowledge-migration.js';
 import {
@@ -337,18 +338,49 @@ export function workspaceGitEnv(base: NodeJS.ProcessEnv, cwd: string, network: b
   return env;
 }
 
+const signInFallback = makeSignInFallback();
+
+/** A named remote's URL in the repository at `cwd`; null when there is no such remote (or no repository). */
+function configuredRemoteUrl(cwd: string, name: string): string | null {
+  try {
+    const out = execFileSync('git', ['config', '--get', `remote.${name}.url`], {
+      encoding: 'utf-8',
+      cwd,
+      env: workspaceGitEnv(process.env, cwd, false),
+      timeout: LOCAL_GIT_TIMEOUT_MS,
+      stdio: [...QUIET_CHILD_STDIO],
+    }).trim();
+    return out === '' ? null : out;
+  } catch {
+    return null;
+  }
+}
+
 export const defaultWorkspaceGit: WorkspaceGit = (args, cwd, options = {}) => {
   const network = options.network === true;
-  return execFileSync('git', args, {
-    encoding: 'utf-8',
-    cwd,
-    env: workspaceGitEnv(process.env, cwd, network),
-    timeout: options.timeoutMs ?? (network ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS),
-    maxBuffer: 16 * 1024 * 1024,
-    ...(options.input === undefined
-      ? { stdio: [...QUIET_CHILD_STDIO] }
-      : { input: options.input, stdio: ['pipe', QUIET_CHILD_STDIO[1], QUIET_CHILD_STDIO[2]] }),
-  });
+  const env = workspaceGitEnv(process.env, cwd, network);
+  const run = (extra: NodeJS.ProcessEnv): string =>
+    execFileSync('git', args, {
+      encoding: 'utf-8',
+      cwd,
+      env: { ...env, ...extra },
+      timeout: options.timeoutMs ?? (network ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS),
+      maxBuffer: 16 * 1024 * 1024,
+      ...(options.input === undefined
+        ? { stdio: [...QUIET_CHILD_STDIO] }
+        : { input: options.input, stdio: ['pipe', QUIET_CHILD_STDIO[1], QUIET_CHILD_STDIO[2]] }),
+    });
+  if (!network) return run({});
+  try {
+    return run({});
+  } catch (error) {
+    // Git had no credential to send: sign it in with the host's own tool, once.
+    const detail = errorText(error);
+    if (!isNotSignedIn(detail)) throw error;
+    const retry = signInFallback.retryEnv(detail, remoteUrlOf(args, (name) => configuredRemoteUrl(cwd, name)), env);
+    if (retry === null) throw error;
+    return run(retry);
+  }
 };
 
 function tryGit(git: WorkspaceGit, args: string[], cwd: string): string | null {

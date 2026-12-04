@@ -131,6 +131,8 @@ import type {
   WorkspaceSetBranchRequest,
   WorkspaceSyncChangedEvent,
   WorkspaceSyncStatus,
+  WorkspaceSignInOptions,
+  WorkspaceSignInResult,
   WorkspaceJoinResult,
   WorkspaceLinkResult,
   WorkspaceMembership,
@@ -7154,6 +7156,10 @@ export interface IpcInvokeMap {
   'workspaces:syncStatus': { request: { slug: string }; response: WorkspaceSyncStatus }
   /** Commit, bring in and send the Workspace's knowledge now — a paused or failed one is tried again. */
   'workspaces:syncNow': { request: { slug: string }; response: WorkspaceSyncStatus }
+  'workspaces:signInOptions': { request: { slug: string }; response: WorkspaceSignInOptions }
+  'workspaces:signInToken': { request: { slug: string; token: string }; response: WorkspaceSignInResult }
+  'workspaces:signInBrowser': { request: { slug: string }; response: WorkspaceSignInResult }
+  'workspaces:cancelSignIn': { request: { slug: string }; response: { ok: true } }
   /**
    * Settle one paused item (an ask or a review) by its path, then sync again;
    * the pause clears once nothing is waiting. `take: 'text'` sends the merged
@@ -8357,6 +8363,10 @@ export const IPC_INVOKE_CHANNELS = [
   'workspaces:setTaskProjects',
   'workspaces:syncStatus',
   'workspaces:syncNow',
+  'workspaces:signInOptions',
+  'workspaces:signInToken',
+  'workspaces:signInBrowser',
+  'workspaces:cancelSignIn',
   'workspaces:resolve',
   'workspaces:reviewAgree',
   'workspaces:reviewDisagree',
@@ -9610,6 +9620,10 @@ export interface FlowWorkspacesApi {
   onChanged(listener: (event: IpcEventPayload<'workspaces:changed'>) => void): Unsubscribe
   syncStatus(request: IpcRequest<'workspaces:syncStatus'>): Promise<IpcResponse<'workspaces:syncStatus'>>
   syncNow(request: IpcRequest<'workspaces:syncNow'>): Promise<IpcResponse<'workspaces:syncNow'>>
+  signInOptions(request: IpcRequest<'workspaces:signInOptions'>): Promise<IpcResponse<'workspaces:signInOptions'>>
+  signInToken(request: IpcRequest<'workspaces:signInToken'>): Promise<IpcResponse<'workspaces:signInToken'>>
+  signInBrowser(request: IpcRequest<'workspaces:signInBrowser'>): Promise<IpcResponse<'workspaces:signInBrowser'>>
+  cancelSignIn(request: IpcRequest<'workspaces:cancelSignIn'>): Promise<IpcResponse<'workspaces:cancelSignIn'>>
   resolve(request: IpcRequest<'workspaces:resolve'>): Promise<IpcResponse<'workspaces:resolve'>>
   reviewAgree(request: IpcRequest<'workspaces:reviewAgree'>): Promise<IpcResponse<'workspaces:reviewAgree'>>
   reviewDisagree(request: IpcRequest<'workspaces:reviewDisagree'>): Promise<IpcResponse<'workspaces:reviewDisagree'>>

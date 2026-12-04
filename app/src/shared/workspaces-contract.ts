@@ -415,10 +415,12 @@ export interface WorkspaceBranchMove {
  *   · `pull-request-required` — the branch only accepts pull requests;
  *   · `author-not-allowed` — the remote refuses the commits' email;
  *   · `access` — this person's access was refused;
+ *   · `not-signed-in` — git had no credential for the host and Flow could not
+ *     sign it in; a sign-in fixes it, nothing is wrong with the access;
  *   · `declined` — another rule of the repository declined the push;
  *   · `unrelated-history` — the branch holds a history unrelated to this Workspace.
  */
-export type WorkspaceSyncCause = 'pull-request-required' | 'author-not-allowed' | 'access' | 'declined' | 'unrelated-history'
+export type WorkspaceSyncCause = 'pull-request-required' | 'author-not-allowed' | 'access' | 'declined' | 'unrelated-history' | 'not-signed-in'
 
 export interface WorkspaceSyncStatus {
   state: WorkspaceSyncState
@@ -790,3 +792,21 @@ export type WorkspaceRemoteResult =
       /** `branch-unusable`: the branch the Workspace was put back on. */
       restored?: string | null
     }
+
+// ── Signing a Workspace's git in ────────────────────────────────────────────
+
+/** A host Flow knows how to sign git in to. */
+export type WorkspaceSignInHost = 'azure' | 'github'
+
+/** `workspaces:signInOptions` — what the Sign in dialog can offer for one Workspace. */
+export interface WorkspaceSignInOptions {
+  /** Whose sign-in, or null for a host Flow has no special way in for (a token still works). */
+  host: WorkspaceSignInHost | null
+  /** The browser way: offered (Azure DevOps with the Azure CLI), shown with its reason (no Azure CLI), or not shown. */
+  browser: 'available' | 'tool-missing' | 'not-offered'
+}
+
+/** `workspaces:signInToken` / `workspaces:signInBrowser` — a sign-in is followed by one sync, whose status is the answer. */
+export type WorkspaceSignInResult =
+  | { ok: true; status: WorkspaceSyncStatus }
+  | { ok: false; detail: string; cancelled?: true }

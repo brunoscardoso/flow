@@ -552,6 +552,9 @@ describe('workspace sync engine — offline, behind, refusals', () => {
     [{ kind: 'declined' }, "Acme's shared repository declined your changes because of a rule set by whoever manages it. Your changes are kept on this computer."],
     [{ kind: 'access' }, "Flow can't reach Acme's shared repository with your access."],
     [{ kind: 'something-newer' }, "Flow can't reach Acme's shared repository with your access."],
+    [{ kind: 'not-signed-in', host: 'azure' }, "Flow isn't signed in to Azure DevOps on this computer. Your knowledge is kept here and syncs after you sign in."],
+    [{ kind: 'not-signed-in', host: 'github' }, "Flow isn't signed in to GitHub on this computer. Your knowledge is kept here and syncs after you sign in."],
+    [{ kind: 'not-signed-in', host: 'gitlab' }, "Flow isn't signed in to Acme's shared repository on this computer. Your knowledge is kept here and syncs after you sign in."],
   ])('no-access names the refusal %o, never the remote\'s own text', async (rejection, sentence) => {
     const h = harness()
     h.answer(SYNC_ARGV, result('no-access', { rejection, detail: 'VS403702 TF402455 https://dev.azure.com/acme/P/_git/ws', ahead: 1 }))
@@ -565,6 +568,7 @@ describe('workspace sync engine — offline, behind, refusals', () => {
     [{ kind: 'declined' }, 'declined'],
     [{ kind: 'author-not-allowed', email: null }, 'author-not-allowed'],
     [{ kind: 'something-newer' }, 'access'],
+    [{ kind: 'not-signed-in', host: 'azure' }, 'not-signed-in'],
   ])('no-access carries its cause %o → %s, so a branch check can tell what is to blame', async (rejection, cause) => {
     const h = harness()
     h.answer(SYNC_ARGV, result('no-access', { rejection, ahead: 1 }))

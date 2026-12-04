@@ -135,6 +135,19 @@ describe('classifyRejection', () => {
     expect(classifyRemoteFailure(detail)).toBe('no-access');
     expect(classifyRejection(detail)).toEqual(expected);
   });
+
+  it('a missing sign-in is its own reason, naming the host Flow can sign in to — a 403 stays a refusal', () => {
+    const noUsername = "fatal: could not read Username for 'https://dev.azure.com': terminal prompts disabled";
+    expect(classifyRemoteFailure(noUsername)).toBe('no-access');
+    expect(classifyRejection(noUsername, 'https://dev.azure.com/example-org/Example/_git/team')).toEqual({ kind: 'not-signed-in', host: 'azure' });
+    expect(classifyRejection("fatal: Authentication failed for 'https://github.com/example/k.git/'", 'https://github.com/example/k.git')).toEqual({
+      kind: 'not-signed-in',
+      host: 'github',
+    });
+    expect(classifyRejection(noUsername, 'https://git.example.com/team/k.git')).toEqual({ kind: 'not-signed-in', host: null });
+    expect(classifyRejection(noUsername)).toEqual({ kind: 'not-signed-in', host: null });
+    expect(classifyRejection('The requested URL returned error: 403', 'https://dev.azure.com/example-org/P/_git/r')).toEqual({ kind: 'access' });
+  });
 });
 
 describe('classifyRemoteFailure', () => {

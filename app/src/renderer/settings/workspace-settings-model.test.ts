@@ -1,3 +1,16 @@
+import { WORKSPACE_SIGNIN_SENTENCES } from '../../main/workspaces/workspace-signin'
+import {
+  SIGN_IN_GET_AZURE_CLI,
+  SIGN_IN_HOW_TO_TOKEN,
+  SIGN_IN_LABEL,
+  SIGN_IN_OPEN_BROWSER,
+  SIGN_IN_OR,
+  SIGN_IN_SAVE,
+  SIGN_IN_SAVING,
+  SIGN_IN_TOKEN_LABEL,
+  SIGN_IN_WAITING,
+  signInDialogView,
+} from './workspace-signin-model'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -474,6 +487,19 @@ function everyString(): string[] {
   out.push(moveTitle('backend'), movedLine('backend', 'Acme'), moveCandidateLabel('docs', 'Default'))
   out.push(collision.introLine('Acme', 1), collision.introLine('Acme', 3))
   for (const choice of collision.choicesFor(['ours', 'theirs', 'merged', 'file'], 'x')) out.push(choice.label)
+  // Signing in: the sync line, the dialog in every shape, and what main answers.
+  out.push(syncLine(status({ state: 'no-access', cause: 'not-signed-in', detail: null }), NOW).text)
+  out.push(SIGN_IN_LABEL, SIGN_IN_OPEN_BROWSER, SIGN_IN_SAVE, SIGN_IN_SAVING, SIGN_IN_TOKEN_LABEL, SIGN_IN_OR, SIGN_IN_WAITING, SIGN_IN_HOW_TO_TOKEN, SIGN_IN_GET_AZURE_CLI)
+  for (const host of ['azure', 'github', null] as const) {
+    for (const browser of ['available', 'tool-missing', 'not-offered'] as const) {
+      const dialog = signInDialogView({ host, browser }, 'Acme')
+      out.push(dialog.title, dialog.body, ...dialog.choices.flatMap((choice) => [choice.title, choice.description, choice.linkText ?? '']))
+    }
+  }
+  for (const sentence of Object.values(WORKSPACE_SIGNIN_SENTENCES)) {
+    if (typeof sentence === 'string') out.push(sentence)
+    else out.push(sentence('azure'), sentence('github'), sentence(null))
+  }
   return out
 }
 
@@ -501,7 +527,8 @@ describe('forbidden-pattern #12: nothing the Workspace surfaces say names a comm
     ['a URL', /https?:|www\.|:\/\/|git@/i],
     ['a backtick', /`/],
     ['a config assignment', /\b[a-z]+_[a-z_]+\b|\b[a-z_]+:\s*(true|false)\b/],
-    ['an internal word', /\b(slug|symlink|projectId|payload|refus(al|ed)|CLI|IPC|JSON|ours|theirs|repo)\b/],
+    // "Azure CLI" is the product's own name, which the sign-in dialog must use to say what to install.
+    ['an internal word', /\b(slug|symlink|projectId|payload|refus(al|ed)|(?<!Azure )CLI|IPC|JSON|ours|theirs|repo)\b/],
     ['an emoji', /\p{Extended_Pictographic}/u],
   ]
 

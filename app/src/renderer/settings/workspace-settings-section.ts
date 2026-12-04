@@ -33,6 +33,7 @@ import {
   openJoinDialog,
   openConnectRemoteDialog,
   openChangeBranchDialog,
+  openSignInDialog,
   openDisconnectRemoteDialog,
   openMoveProjectDialog,
   openRemoveProjectDialog,
@@ -40,6 +41,7 @@ import {
   openRenameDialog,
   readOpenProjects,
 } from './workspace-dialogs-view'
+import { SIGN_IN_LABEL } from './workspace-signin-model'
 import {
   ACTION_FAILED_LINE,
   CANCEL_LABEL,
@@ -436,6 +438,9 @@ export class WorkspaceSettingsSection {
         this.#button(JOIN_INSTEAD_LABEL, () => void openJoinDialog({ remote, branch }).then(() => this.refresh()), 'join-instead'),
       )
     }
+    if (view.hasRemote && view.sync.signIn === true) {
+      syncActions.push(this.#button(SIGN_IN_LABEL, () => void this.#signIn(view.slug, view.name), 'sign-in'))
+    }
     if (view.hasRemote) {
       const syncNow = this.#button(SYNC_NOW_LABEL, () => void this.#syncNow(view.slug), 'sync-now')
       syncNow.disabled = !view.sync.canSyncNow
@@ -678,6 +683,15 @@ export class WorkspaceSettingsSection {
     if (!changed || this.#disposed) return
     this.#notices.delete(slug)
     await this.refresh()
+  }
+
+  /** Sign in, then show the status of the sync that followed; nothing changes when the dialog is dismissed. */
+  async #signIn(slug: string, name: string): Promise<void> {
+    const status = await openSignInDialog({ slug, name })
+    if (status === null || this.#disposed) return
+    this.#sync.set(slug, status)
+    this.#notices.delete(slug)
+    this.#render()
   }
 
   async #syncNow(slug: string): Promise<void> {

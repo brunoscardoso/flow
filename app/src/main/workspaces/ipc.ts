@@ -30,6 +30,7 @@ import type {
 import { timed } from '../ipc/slow-handler'
 import type { WorkspaceRegistry } from './workspace-registry'
 import type { WorkspaceRemoteSetup } from './workspace-remote'
+import type { WorkspaceSignIn } from './workspace-signin'
 import type { MergeReasons } from './merge-reasons'
 
 export interface WorkspaceChannelDependencies {
@@ -86,6 +87,8 @@ export interface WorkspaceChannelDependencies {
    * `unset-remote`, then one sync.
    */
   remote: WorkspaceRemoteSetup
+  /** REQUIRED (allowed-pattern #26): signing a Workspace's git in — a token, or the browser through the Azure CLI. */
+  signIn: WorkspaceSignIn
   /**
    * REQUIRED (allowed-pattern #26): the Workspace's shared merge reasons —
    * the CLI's `merge-decision list` / `remove`, run async.
@@ -118,6 +121,8 @@ const MAX_TASK_PROJECTS = 32
 const MAX_FIELD_LENGTH = 2048
 /** A merged text a person settled on — far beyond any note, well inside one IPC message. */
 const MAX_RESOLVE_TEXT_LENGTH = 1024 * 1024
+/** A pasted token is short; anything longer is not one. */
+const MAX_SIGNIN_TOKEN_LENGTH = 4096
 const RESOLVE_TAKES = ['ours', 'theirs', 'merged', 'text'] as const
 const REVIEW_GROUPS: readonly WorkspaceMergeGroupKey[] = ['kept-both', 'took-theirs', 'kept-mine', 'merged', 'identical']
 /** The most items one review request names (a review is bounded by the CLI's batch anyway). */
@@ -394,6 +399,35 @@ export function registerWorkspaceChannels(deps: WorkspaceChannelDependencies): (
   handle('workspaces:syncNow', (request) => {
     const channel = 'workspaces:syncNow'
     return deps.sync.syncNow(requiredString(record(request, channel)['slug'], channel, 'slug'))
+  })
+
+  // ── Signing a Workspace's git in — the token is passed on and never kept or logged here ──
+
+  handle('workspaces:signInOptions', (request) => {
+    const channel = 'workspaces:signInOptions'
+    return deps.signIn.options(requiredString(record(request, channel)['slug'], channel, 'slug'))
+  })
+
+  handle('workspaces:signInToken', (request) => {
+    const channel = 'workspaces:signInToken'
+    const body = record(request, channel)
+    const slug = requiredString(body['slug'], channel, 'slug')
+    const token = body['token']
+    if (typeof token !== 'string' || token.length > MAX_SIGNIN_TOKEN_LENGTH) {
+      throw new WorkspaceRequestError(channel, 'token must be a string of at most 4 KB')
+    }
+    return deps.signIn.withToken(slug, token)
+  })
+
+  handle('workspaces:signInBrowser', (request) => {
+    const channel = 'workspaces:signInBrowser'
+    return deps.signIn.withBrowser(requiredString(record(request, channel)['slug'], channel, 'slug'))
+  })
+
+  handle('workspaces:cancelSignIn', (request) => {
+    const channel = 'workspaces:cancelSignIn'
+    deps.signIn.cancel(requiredString(record(request, channel)['slug'], channel, 'slug'))
+    return { ok: true as const }
   })
 
   handle('workspaces:resolve', (request) => {

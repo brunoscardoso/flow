@@ -60,6 +60,7 @@ const CAUSE_NOTES: Record<WorkspaceSyncCause, string> = {
   'unrelated-history': 'holds something else',
   'author-not-allowed': 'can’t be used',
   access: 'can’t be used',
+  'not-signed-in': 'needs a sign-in',
 }
 
 export interface BranchOption {

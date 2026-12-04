@@ -112,6 +112,7 @@ import { createMergeReasons } from './workspaces/merge-reasons'
 import { createWorkspaceRegistry, type WorkspaceRegistry } from './workspaces/workspace-registry'
 import { createHostToolSpawner, createHostTools, type HostToolSpawner } from './workspaces/host-tools'
 import { createWorkspaceRemoteSetup } from './workspaces/workspace-remote'
+import { createSignInRunner, createWorkspaceSignIn, type SignInRunner } from './workspaces/workspace-signin'
 import { createWorkspacePlacement, type WorkspacePlacement } from './workspaces/workspace-placement'
 import { announceFlowLinksChanged } from './project/flow-link-events'
 import { realPathThroughLinksSync } from './project/paths'
@@ -1011,8 +1012,27 @@ function bootstrapMainProcess(): void {
       console.warn('[BasicDiscovery] re-check failed', error)
     })
   }
+  // Every Workspace verb that talks to the shared repository (join, branches,
+  // sync, promote) runs git, and git needs the person's PATH: a credential
+  // helper their git config names (Git Credential Manager, a Homebrew git's
+  // own config) and the `az` / `gh` the sign-in fallback asks for a token all
+  // live outside a GUI-launched app's PATH. Without it a person whose terminal
+  // git syncs fine was told Flow "can't reach the repository with your access"
+  // (user report 2026-12-02). A hidden run keeps the inherited PATH.
+  const runWorkspaceCli = async (
+    cwd: string,
+    args: readonly string[],
+    options: { timeoutMs?: number } = {},
+  ): ReturnType<typeof runBundledCliCapturing> => {
+    const userEnv = process.env['FLOW_E2E'] === '1' ? null : await userPathEnv().catch(() => null)
+    const path = userEnv?.['PATH']
+    return runBundledCliCapturing(bundledCli, cwd, args, {
+      ...options,
+      ...(path === undefined ? {} : { env: { PATH: path } }),
+    })
+  }
   const workspaces = createWorkspaceRegistry({
-    runCli: (cwd, args, options) => runBundledCliCapturing(bundledCli, cwd, args, options),
+    runCli: runWorkspaceCli,
     settings: appSettings,
     homeDir: app.getPath('home'),
     onChanged: (event) => {
@@ -1044,18 +1064,10 @@ function bootstrapMainProcess(): void {
     return found ?? app.getPath('home')
   }
   const workspaceSync = createWorkspaceSync({
-    runCli: (cwd, args, options) => runBundledCliCapturing(bundledCli, cwd, args, options),
-    // `workspace promote` asks the code host's own tool (`gh`) itself: its child
-    // gets the person's PATH — the same resolution the host tools use, so it
-    // finds the same `gh` binary (a GUI-launched app cannot see Homebrew's folder).
-    runPromotionCli: async (cwd, args, options) => {
-      const userEnv = process.env['FLOW_E2E'] === '1' ? null : await userPathEnv().catch(() => null)
-      const path = userEnv?.['PATH']
-      return runBundledCliCapturing(bundledCli, cwd, args, {
-        ...options,
-        ...(path === undefined ? {} : { env: { PATH: path } }),
-      })
-    },
+    runCli: runWorkspaceCli,
+    // `workspace promote` asks the code host's own tool (`gh`) itself, so it
+    // needs the person's PATH for the same reason.
+    runPromotionCli: runWorkspaceCli,
     // The brief model through the agent manager's one-shot path; a hidden run
     // answers it only through its seam, so no hidden run reaches a real model.
     mergeIntent: async ({ slug, kind, title, base, ours, theirs, reasons, signal }) => {
@@ -3710,6 +3722,22 @@ const understandFeature = async (request: {
       sync: workspaceSync,
       log: (message, detail) => console.warn(`[Workspaces] ${message}`, detail ?? {}),
     }),
+    // Signing a Workspace's git in when sync finds no credential (user report
+    // 2026-12-02): a token kept in git's own store, or the browser through the
+    // Azure CLI. A hidden end-to-end run never reaches real git, az or the
+    // keychain: under FLOW_E2E every command answers "not installed".
+    signIn: createWorkspaceSignIn({
+      workspaces: async () => {
+        const listed = await workspaces.list()
+        return listed.ok ? listed.workspaces.map((workspace) => ({ slug: workspace.slug, remote: workspace.remote })) : []
+      },
+      run:
+        process.env['FLOW_E2E'] === '1'
+          ? ((async () => ({ ok: false, stdout: '', stderr: '', missing: true })) satisfies SignInRunner)
+          : createSignInRunner(async () => (await userPathEnv().catch(() => null)) ?? process.env),
+      sync: workspaceSync,
+      log: (message, detail) => console.warn(`[Workspaces] ${message}`, detail ?? {}),
+    }),
     placement,
     openRoots: () => (projectRegistry?.getRoots() ?? []).map((root) => root.rootPath),
     connections: {
@@ -3869,6 +3897,9 @@ const understandFeature = async (request: {
       // Reads a build context's content, so an image built for the same code
       // is reused instead of built again (image-cache.ts). Read-only git calls.
       git: createDockerRunner({ command: 'git' }),
+      // A start waits briefly for a port a replaced container is still letting
+      // go of (user report 2026-12-03: "bind: address already in use").
+      waitPortFree: (port, timeoutMs) => waitForPortFree(port, { timeoutMs, connect }),
     })
     // USAGE SUGGESTIONS (a): the commands a person enters in Flow's own
     // interactive shells, keyed by the terminal's project; one writer, written

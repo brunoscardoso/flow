@@ -340,6 +340,7 @@ type CliRejection =
   | { kind: 'author-not-allowed'; email: string | null }
   | { kind: 'pull-request-required' }
   | { kind: 'declined' }
+  | { kind: 'not-signed-in'; host: 'azure' | 'github' | null }
 
 /** One item a committed merge decided (the CLI's `mergedItems`); `held` = the Workspace's version kept, this machine's text aside. */
 interface CliMergedItem {
@@ -696,6 +697,10 @@ function readRejection(value: unknown): CliRejection | null {
     case 'pull-request-required':
     case 'declined':
       return { kind: value['kind'] }
+    case 'not-signed-in': {
+      const host = value['host']
+      return { kind: 'not-signed-in', host: host === 'azure' || host === 'github' ? host : null }
+    }
     case 'author-not-allowed': {
       const email = value['email']
       return { kind: 'author-not-allowed', email: typeof email === 'string' && email.trim() !== '' ? email : null }
@@ -737,6 +742,10 @@ export const WORKSPACE_SYNC_SENTENCES = {
   offline: (name: string) =>
     `Flow couldn't reach ${name}'s shared repository. Your changes are kept on this computer, and Flow will try again.`,
   noAccess: (name: string) => `Flow can't reach ${name}'s shared repository with your access.`,
+  notSignedIn: (name: string, host: 'azure' | 'github' | null) =>
+    host === null
+      ? `Flow isn't signed in to ${name}'s shared repository on this computer. Your knowledge is kept here and syncs after you sign in.`
+      : `Flow isn't signed in to ${host === 'azure' ? 'Azure DevOps' : 'GitHub'} on this computer. Your knowledge is kept here and syncs after you sign in.`,
   authorNotAllowed: (name: string, email: string | null) =>
     email === null
       ? `${name}'s shared repository refused your changes because of the email address on them. Your changes are kept on this computer.`
@@ -802,6 +811,8 @@ function noAccessSentence(name: string, rejection: CliRejection | null): string 
       return WORKSPACE_SYNC_SENTENCES.pullRequestRequired(name)
     case 'declined':
       return WORKSPACE_SYNC_SENTENCES.declined(name)
+    case 'not-signed-in':
+      return WORKSPACE_SYNC_SENTENCES.notSignedIn(name, rejection.host)
     default:
       return WORKSPACE_SYNC_SENTENCES.noAccess(name)
   }

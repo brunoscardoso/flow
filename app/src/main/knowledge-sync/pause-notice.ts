@@ -98,10 +98,11 @@ export function workspacePauseNotification(
       kind: 'state-change',
       rootId: workspaceNotificationRoot(slug),
       label,
-      title: 'Shared repository refused the sync',
+      // A missing sign-in is not a refusal: amber, and named for what fixes it.
+      title: status.cause === 'not-signed-in' ? 'Workspace sync needs a sign-in' : 'Shared repository refused the sync',
       body: status.detail,
       timestamp,
-      level: 'error',
+      level: status.cause === 'not-signed-in' ? 'warn' : 'error',
       action: { label: 'Open Workspace settings', event: WORKSPACE_SETTINGS_EVENT, detail },
     }
   }
