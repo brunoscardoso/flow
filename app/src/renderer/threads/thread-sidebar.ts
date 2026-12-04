@@ -16,6 +16,7 @@ import { chainCleanup, listenUntilRemoved } from './scoped-listener'
 import '../components'
 import {
   CREATE_SOURCES,
+  firstMessageOf,
   SOURCE_PLACEHOLDER,
   submitState,
   type CreateSource,
@@ -1173,9 +1174,9 @@ export class ThreadSidebar {
               // turn sends below; main adopts that decision only on a match.
               // Not for autopilot: the chain may send its own first message,
               // and a decision for text nobody sends is a model call wasted.
-              ...(draft.description === '' || draft.autopilot === true
+              ...(firstMessageOf(draft) === '' || draft.autopilot === true
                 ? {}
-                : { firstPrompt: draft.description }),
+                : { firstPrompt: firstMessageOf(draft) }),
             })
             .catch((error: unknown) =>
               console.error('flow: could not take the chosen branch', error),
@@ -1196,13 +1197,16 @@ export class ThreadSidebar {
       // loader started first, and the checkout is cut underneath a screen that
       // already shows what is happening. The send still waits for it, so a turn
       // never begins in the project's own files when a branch was asked for.
-      if (draft !== null && (draft.description !== '' || draft.attachments.length > 0)) {
+      // Attached text files ride IN the message, ahead of what was typed —
+      // `firstMessageOf`, the same fold an open thread's composer applies.
+      const firstMessage = draft === null ? '' : firstMessageOf(draft)
+      if (draft !== null && (firstMessage !== '' || draft.attachments.length > 0)) {
         const first = this.#handlers.startFirstTurn
         if (first) {
-          await first(threadId, draft.description, draft.attachments, settle)
+          await first(threadId, firstMessage, draft.attachments, settle)
         } else {
           await settle()
-          await this.#startTask(threadId, draft.description, draft.attachments)
+          await this.#startTask(threadId, firstMessage, draft.attachments)
         }
       } else {
         await settle()
