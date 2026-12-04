@@ -1,6 +1,7 @@
 import {
   CREATE_SOURCES,
   EMPTY_THREAD_DRAFT,
+  firstMessageOf,
   SOURCE_PLACEHOLDER,
   sourceLabel,
   submitState,
@@ -105,5 +106,31 @@ describe('EMPTY_THREAD_DRAFT', () => {
   it('starts from scratch with no card', () => {
     expect(EMPTY_THREAD_DRAFT.source).toBe('manual')
     expect(EMPTY_THREAD_DRAFT.asTask).toBe(false)
+  })
+})
+
+describe('firstMessageOf — files attached on the new-thread page', () => {
+  const spec = { id: 'file:1', source: 'file' as const, label: 'spec.md', text: '# Spec\nDo X.' }
+
+  it('sends what was typed unchanged when nothing is attached', () => {
+    expect(firstMessageOf({ description: 'fix the login' })).toBe('fix the login')
+    expect(firstMessageOf({ description: 'fix the login', contextFiles: [] })).toBe('fix the login')
+  })
+
+  it('puts each file ahead of the typed text, as the composer does', () => {
+    const message = firstMessageOf({ description: 'build this', contextFiles: [spec] })
+    expect(message).toBe('Context from spec.md:\n```\n# Spec\nDo X.\n```\n\nbuild this')
+  })
+
+  it('sends the file alone when nothing was typed', () => {
+    expect(firstMessageOf({ description: '', contextFiles: [spec] })).toBe(
+      'Context from spec.md:\n```\n# Spec\nDo X.\n```',
+    )
+  })
+
+  it('leaves the description itself alone — it still names the thread', () => {
+    const draft = { ...EMPTY_THREAD_DRAFT, description: 'build this', contextFiles: [spec] }
+    firstMessageOf(draft)
+    expect(draft.description).toBe('build this')
   })
 })

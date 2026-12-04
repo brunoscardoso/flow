@@ -1,6 +1,7 @@
 // The rules two create dialogs share — pure, DOM-free, testable.
 import type { MessageAttachmentInput, WorktreeStart } from '../../shared/ipc-contract'
 import type { HuntConfig } from '../loops/hunt-config'
+import { serializeContextChips, type ContextChipRef } from './context-chips'
 
 //
 // WHAT IS SHARED AND WHAT IS NOT. `#promptNewTask` is 257 lines closing over
@@ -181,6 +182,15 @@ export interface ThreadDraft {
   /** Images to send with the description, as its first message. */
   attachments: MessageAttachmentInput[]
   /**
+   * Text files attached on the new-thread page (.md, logs, code, a `.har`
+   * summary), as context chips. OPTIONAL, AND ABSENT IS NONE.
+   *
+   * Kept apart from `description` on purpose: the description still names the
+   * thread, seeds its branch and aims its hunt, and a spec's contents must not
+   * do any of those. The two meet only in `firstMessageOf`.
+   */
+  contextFiles?: ContextChipRef[]
+  /**
    * The loop this thread was asked to run as, when somebody switched it on.
    *
    * OPTIONAL, AND ABSENT IS THE NORMAL CASE. A thread is a conversation; a
@@ -190,6 +200,16 @@ export interface ThreadDraft {
    * than starting a hunt against a name nobody chose.
    */
   hunt?: { config: HuntConfig; loop: string | null }
+}
+
+/**
+ * The text of a new thread's first message: each attached file as a labelled
+ * fenced block, then what was typed — the same fold the composer applies to a
+ * message in an open thread (`serializeContextChips`), so the agent reads a
+ * file attached here exactly as it reads one attached there.
+ */
+export function firstMessageOf(draft: Pick<ThreadDraft, 'description' | 'contextFiles'>): string {
+  return serializeContextChips(draft.contextFiles ?? [], draft.description)
 }
 
 export const EMPTY_THREAD_DRAFT: ThreadDraft = {
