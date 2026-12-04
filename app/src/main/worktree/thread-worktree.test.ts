@@ -9,10 +9,12 @@ import {
   checkoutName,
   worktreeUnavailableNote,
   worktreeNameArgs,
+  mayCutCheckout,
   type RunResult,
   type WorktreeThread,
 } from './thread-worktree'
 import { resolveWorktreeSettings } from '../flow/worktree-settings'
+import type { WorktreePlacement } from '../store/thread-store'
 import { MAX_SLUG_LENGTH, THREAD_BRANCH_PREFIX } from '../../shared/thread-branch'
 
 const ROOT = '/repo'
@@ -69,6 +71,8 @@ interface Harness {
   progress: { state: string; detail?: string }[]
   /** `detach` and `setup` in the order they actually happened. */
   order: string[]
+  /** Every placement the service recorded, in order. */
+  placementWrites: WorktreePlacement[]
 }
 
 function harness(
@@ -98,6 +102,12 @@ function harness(
     pathPresent?: (path: string) => boolean
     /** The project's setup command runner. ABSENT → no setup ever runs. */
     setup?: (cwd: string, command: string, opts: { timeoutMs?: number }) => RunResult
+    /**
+     * Where a person said this thread works. Default `own`: every case written
+     * before the placement was stored describes a thread that asked for a copy.
+     * `null` is a thread nobody chose a copy for — the worktree switch left off.
+     */
+    placement?: WorktreePlacement | null
   } = {},
 ): Harness {
   const record = options.record ?? thread()
@@ -111,6 +121,8 @@ function harness(
   const detachCalls: string[] = []
   const progress: { state: string; detail?: string }[] = []
   const order: string[] = []
+  let placement: WorktreePlacement | null = options.placement === undefined ? 'own' : options.placement
+  const placementWrites: WorktreePlacement[] = []
   /** Every per-project checkout record the service wrote. */
   const attachedWritten: Array<{
     rootPath: string
@@ -126,6 +138,11 @@ function harness(
           record.worktreeBranch = worktree.branch
           record.worktreeBase = worktree.base
         }
+      },
+      getWorktreePlacement: () => placement,
+      setWorktreePlacement: (_id, next) => {
+        placement = next
+        placementWrites.push(next)
       },
       appendMessage: (_id, _role, content) => notes.push(content),
       // The folder-behind notice's once-per-thread guard reads what this
@@ -225,6 +242,7 @@ function harness(
     detachCalls,
     progress,
     order,
+    placementWrites,
   }
 }
 
@@ -2515,5 +2533,95 @@ describe('prepare — what no longer waits for what', () => {
     await prepared
     expect(h.cliCalls.some((args) => args[1] === 'create')).toBe(true)
     expect(h.written[0]).toMatchObject({ baseMayBeBehind: false })
+  })
+})
+
+// ── A checkout is cut only when somebody chose one (2026-12-04) ─────────────
+//
+// Live report: a thread started with the worktree switch OFF ran its first turn
+// in the project folder (on `release-dev`, mid-merge) and its SECOND turn in a
+// fresh checkout of `main`, because the composer settles the worktree before
+// every send with nothing but the thread id.
+describe('placement: the switch left off stays off', () => {
+  const cut = (h: Harness): boolean => h.cliCalls.some((args) => args[1] === 'create')
+
+  it('the composer-shaped call cuts nothing for a thread nobody chose a copy for', async () => {
+    const h = harness({ placement: null })
+    await expect(h.service.prepare('t1')).resolves.toEqual({ status: 'in-project' })
+    await expect(h.service.prepare('t1', { ask: true })).resolves.toEqual({ status: 'in-project' })
+    expect(cut(h)).toBe(false)
+    expect(h.written).toEqual([])
+    expect(h.placementWrites).toEqual([])
+  })
+
+  it('…and the same thread is cut once a person turns the switch on', async () => {
+    const h = harness({ placement: null })
+    await h.service.prepare('t1', { requested: true, carry: 'clean' })
+    expect(cut(h)).toBe(true)
+    expect(h.placementWrites).toEqual(['own'])
+    // From then on the bare send-path call keeps it (it reports `ready`).
+    await expect(h.service.prepare('t1')).resolves.toMatchObject({ status: 'ready' })
+  })
+
+  it('an explicit "in the project" is remembered, and later sends still cut nothing', async () => {
+    const h = harness({ placement: null })
+    await expect(h.service.prepare('t1', { worktree: 'project' })).resolves.toEqual({
+      status: 'in-project',
+    })
+    expect(h.placementWrites).toEqual(['project'])
+    await expect(h.service.prepare('t1')).resolves.toEqual({ status: 'in-project' })
+    expect(cut(h)).toBe(false)
+  })
+
+  it('a copy chosen at creation is remembered BEFORE the cut, so a failed cut is retried', async () => {
+    let attempts = 0
+    const h = harness({
+      placement: null,
+      cli: (args) => {
+        if (args[1] !== 'create') return ok('')
+        attempts += 1
+        return attempts === 1
+          ? refused('busy')
+          : ok(JSON.stringify({ status: 'created', path: CHECKOUT, branch: null }))
+      },
+    })
+    await h.service.prepare('t1', { carry: 'clean', start: { kind: 'trunk' } })
+    expect(h.placementWrites).toEqual(['own'])
+    expect(h.written).toEqual([])
+    await h.service.prepare('t1')
+    expect(attempts).toBe(2)
+    expect(h.written[0]).toMatchObject({ path: CHECKOUT })
+  })
+
+  it('a loop-driven thread is still cut automatically', async () => {
+    const h = harness({ placement: null, record: thread({ originLoop: 'board' }) })
+    await h.service.prepare('t1', { ask: false })
+    expect(cut(h)).toBe(true)
+  })
+
+  it('a thread whose recorded checkout went missing is re-cut, placement or not', async () => {
+    const h = harness({
+      placement: null,
+      record: thread({ worktreePath: CHECKOUT }),
+      checkoutPresent: () => false,
+    })
+    await h.service.prepare('t1')
+    expect(cut(h)).toBe(true)
+  })
+})
+
+describe('mayCutCheckout', () => {
+  const none = { worktreePath: null, originLoop: null }
+  it.each([
+    ['nobody chose', none, null, {}, false],
+    ['the project was chosen', none, 'project', {}, false],
+    ['a copy was chosen earlier', none, 'own', {}, true],
+    ['a person asks now', none, 'project', { requested: true }, true],
+    ['the create path names a start', none, null, { start: { kind: 'trunk' } }, true],
+    ['the create path names a branch', none, null, { branch: 'feat/x' }, true],
+    ['a loop drives it', { worktreePath: null, originLoop: 'board' }, null, {}, true],
+    ['a checkout is on record', { worktreePath: CHECKOUT, originLoop: null }, null, {}, true],
+  ] as const)('%s → %s', (_name, record, placement, options, expected) => {
+    expect(mayCutCheckout(record, placement, options as Parameters<typeof mayCutCheckout>[2])).toBe(expected)
   })
 })

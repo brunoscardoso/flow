@@ -36,12 +36,21 @@ import {
 } from './create-modal'
 import { projectName } from './multi-project-picker'
 import { buildModelOptions } from './model-options'
+import { MAX_ATTACHMENTS_PER_MESSAGE } from './image-attachment'
+import { addAttachmentWithOutcome, attachmentDataUrl, removeAttachment } from './attachment-chips'
 import {
-  MAX_ATTACHMENTS_PER_MESSAGE,
-  attachmentId,
-  validateAttachment,
-} from './image-attachment'
-import { addAttachmentWithOutcome, removeAttachment } from './attachment-chips'
+  ATTACH_ACCEPT,
+  attachmentFilesFromDataTransfer,
+  batchIsEmpty,
+  dragHasFiles,
+  readHarFileChip,
+  readImageAttachment,
+  readTextFileChip,
+  splitAttachmentFiles,
+  type AttachmentBatch,
+} from './attachment-ingest'
+import { rejectReasonMessage } from './text-file-attach'
+import { addContextChip, dismissContextChip } from './context-chips'
 import { computeCommandInsertion } from './command-insertion'
 import { createModelEffortMenu } from './model-effort-menu'
 import { createNewThreadBranchChip } from './new-thread-branch-chip'
@@ -51,7 +60,6 @@ import { createHuntConfig, HUNT_CONFIG_STYLES } from '../loops/hunt-config-view'
 import { emptyHuntConfig } from '../loops/hunt-config'
 import type {
   LoopsSnapshot,
-  MessageAttachmentInput,
   SlashCommand,
   WorktreeBranchChoices,
   WorktreeStart,
@@ -182,7 +190,7 @@ export function createNewThreadPage(onClose: () => void): NewThreadPage {
   element.appendChild(card)
 
   // ── State ───────────────────────────────────────────────────────────────
-  let draft: ThreadDraft = { ...EMPTY_THREAD_DRAFT, roots: [], attachments: [] }
+  let draft: ThreadDraft = { ...EMPTY_THREAD_DRAFT, roots: [], attachments: [], contextFiles: [] }
   let roots: readonly RegisteredProject[] = []
   let commands: readonly SlashCommand[] = []
   let settle: ((value: ThreadDraft | null) => void) | null = null
@@ -407,9 +415,35 @@ export function createNewThreadPage(onClose: () => void): NewThreadPage {
       closeCommandMenu()
     }
   })
+  // Paste a screenshot or a copied file: it is attached, as in an open
+  // thread's composer, instead of landing in the box as raw bytes. A paste
+  // carrying no files (plain text) is left alone.
+  description.addEventListener('paste', (event) => {
+    const batch = attachmentFilesFromDataTransfer(event.clipboardData)
+    if (batchIsEmpty(batch)) return
+    event.preventDefault()
+    void takeBatch(batch)
+  })
   shell.appendChild(description)
 
-  // Attached images, above the footer so they read as part of the message
+  // Drop files anywhere on the message box. Propagation stops here so the
+  // window's own drop handler does not also open the file in the editor.
+  const clearDrop = (): void => shell.classList.remove('fl-newthread-dropping')
+  shell.addEventListener('dragover', (event) => {
+    if (!dragHasFiles(event.dataTransfer)) return
+    event.preventDefault()
+    shell.classList.add('fl-newthread-dropping')
+  })
+  shell.addEventListener('dragleave', clearDrop)
+  shell.addEventListener('drop', (event) => {
+    clearDrop()
+    if (!dragHasFiles(event.dataTransfer)) return
+    event.preventDefault()
+    event.stopPropagation()
+    void takeBatch(attachmentFilesFromDataTransfer(event.dataTransfer))
+  })
+
+  // Attached images and files, above the footer so they read as part of the message
   // rather than as another control.
   const attachRow = document.createElement('div')
   attachRow.className = 'fl-newthread-attachments'
@@ -424,18 +458,19 @@ export function createNewThreadPage(onClose: () => void): NewThreadPage {
   // button; it never renders.
   const filePicker = document.createElement('input')
   filePicker.type = 'file'
-  filePicker.accept = 'image/png,image/jpeg,image/gif,image/webp'
+  // The composer's list, so a file an open thread takes is one a new thread takes.
+  filePicker.accept = ATTACH_ACCEPT
   filePicker.multiple = true
   filePicker.style.display = 'none'
   filePicker.addEventListener('change', () => {
-    void takeFiles(Array.from(filePicker.files ?? []))
+    void takeBatch(splitAttachmentFiles(Array.from(filePicker.files ?? [])))
     filePicker.value = ''
   })
   footer.appendChild(filePicker)
 
   // The composer's own footer glyphs, so the two message boxes in this app do
   // not use different marks for the same two verbs.
-  const attachBtn = footerButton('file', 'Attach an image', () => filePicker.click())
+  const attachBtn = footerButton('file', 'Attach an image or file', () => filePicker.click())
   footer.appendChild(attachBtn)
 
   // The / menu. The composer offers these while you type; here there is no
@@ -608,61 +643,103 @@ export function createNewThreadPage(onClose: () => void): NewThreadPage {
   }
 
   /**
-   * Read picked files into the draft.
+   * Read picked, pasted or dropped files into the draft.
    *
-   * Validation and the cap are the composer's, not a second opinion: the same
-   * `validateAttachment` / `addAttachmentWithOutcome` that guard a message sent
-   * from a live thread guard this one, because it IS a message sent from a live
-   * thread — just one whose thread does not exist yet (allowed-pattern #14).
+   * The reading rules are the composer's, not a second opinion (attachment-
+   * ingest.ts): images become vision attachments under the same validation and
+   * cap, text files and `.har` summaries become context chips, and a refused
+   * file says why. A message sent from here IS a message sent from a thread —
+   * one whose thread does not exist yet (allowed-pattern #14).
    */
-  async function takeFiles(files: File[]): Promise<void> {
-    for (const file of files) {
-      const check = validateAttachment({ mediaType: file.type, byteSize: file.size })
-      if (!check.ok) {
-        setNotice(check.reason)
+  async function takeBatch(batch: AttachmentBatch): Promise<void> {
+    const refusals: string[] = batch.rejected.map((file) => rejectReasonMessage(file.name, file.reason))
+    let capped = false
+    for (const file of batch.images) {
+      const read = await readImageAttachment(file)
+      if (!read.ok) {
+        refusals.push(read.reason)
         continue
       }
-      const bytes = new Uint8Array(await file.arrayBuffer())
-      let binary = ''
-      for (const byte of bytes) binary += String.fromCharCode(byte)
-      const dataBase64 = btoa(binary)
-      const item: MessageAttachmentInput = {
-        id: attachmentId(file.type, file.size, dataBase64.slice(0, 64)),
-        mediaType: file.type,
-        fileName: file.name,
-        byteSize: file.size,
-        dataBase64,
-      }
-      const outcome = addAttachmentWithOutcome(draft.attachments, item)
+      const outcome = addAttachmentWithOutcome(draft.attachments, read.item)
       draft.attachments = [...outcome.list]
-      if (outcome.outcome === 'cap-reached') {
-        setNotice(`Up to ${MAX_ATTACHMENTS_PER_MESSAGE} images per message.`)
-      }
+      if (outcome.outcome === 'cap-reached') capped = true
     }
+    const chipFiles = [
+      ...batch.texts.map((file) => ({ file, read: readTextFileChip })),
+      ...batch.hars.map((file) => ({ file, read: readHarFileChip })),
+    ]
+    for (const { file, read } of chipFiles) {
+      const result = await read(file)
+      if (!result.ok) {
+        refusals.push(rejectReasonMessage(result.refused.name, result.refused.reason))
+        continue
+      }
+      draft.contextFiles = [...addContextChip(draft.contextFiles ?? [], result.chip)]
+    }
+    if (capped) refusals.push(`Up to ${MAX_ATTACHMENTS_PER_MESSAGE} images per message.`)
+    setNotice(refusals.join(' '))
     renderAttachments()
+    paintSubmit()
+    description.focus()
   }
 
   function renderAttachments(): void {
     attachRow.textContent = ''
     for (const item of draft.attachments) {
-      const chip = document.createElement('span')
-      chip.className = 'fl-newthread-attachment'
-      const name = document.createElement('span')
-      name.textContent = item.fileName
-      name.className = 'fl-newthread-attachment-name'
-      const drop = document.createElement('button')
-      drop.type = 'button'
-      drop.textContent = '×'
-      drop.className = 'fl-newthread-attachment-drop'
-      drop.setAttribute('aria-label', `Remove ${item.fileName}`)
-      drop.addEventListener('click', () => {
-        draft.attachments = [...removeAttachment(draft.attachments, item.id)]
-        renderAttachments()
-      })
-      chip.append(name, drop)
-      attachRow.appendChild(chip)
+      attachRow.appendChild(
+        attachmentChip(
+          item.fileName,
+          () => {
+            draft.attachments = [...removeAttachment(draft.attachments, item.id)]
+          },
+          attachmentDataUrl(item),
+        ),
+      )
     }
-    attachRow.hidden = draft.attachments.length === 0
+    for (const chip of draft.contextFiles ?? []) {
+      attachRow.appendChild(
+        attachmentChip(chip.label, () => {
+          draft.contextFiles = [...dismissContextChip(draft.contextFiles ?? [], chip.id)]
+        }),
+      )
+    }
+    attachRow.hidden = draft.attachments.length === 0 && (draft.contextFiles ?? []).length === 0
+  }
+
+  /**
+   * One attached thing and a × that takes it off again. An image shows as its
+   * thumbnail, named in the tooltip — the composer's image chip — and a text
+   * file shows its name.
+   */
+  function attachmentChip(label: string, remove: () => void, thumbnail?: string): HTMLElement {
+    const chip = document.createElement('span')
+    chip.className = 'fl-newthread-attachment'
+    chip.title = label
+    let name: HTMLElement
+    if (thumbnail === undefined) {
+      name = document.createElement('span')
+      name.textContent = label
+      name.className = 'fl-newthread-attachment-name'
+    } else {
+      chip.classList.add('fl-newthread-attachment-image')
+      const img = document.createElement('img')
+      img.className = 'fl-newthread-attachment-thumb'
+      img.src = thumbnail
+      img.alt = label
+      name = img
+    }
+    const drop = document.createElement('button')
+    drop.type = 'button'
+    drop.textContent = '×'
+    drop.className = 'fl-newthread-attachment-drop'
+    drop.setAttribute('aria-label', `Remove ${label}`)
+    drop.addEventListener('click', () => {
+      remove()
+      renderAttachments()
+      paintSubmit()
+    })
+    chip.append(name, drop)
+    return chip
   }
 
   /** The footer slash button — open the whole list (append mode), or close it. */
@@ -919,6 +996,7 @@ export function createNewThreadPage(onClose: () => void): NewThreadPage {
         ...EMPTY_THREAD_DRAFT,
         roots: input.primary === null ? [] : [input.primary],
         attachments: [],
+        contextFiles: [],
         effort: effortPicker.value,
         model: modelPicker.value,
       }
@@ -1079,6 +1157,12 @@ function injectStyles(): void {
       border-color: var(--fl-color-focus-ring);
       box-shadow: 0 0 0 1px var(--fl-color-focus-ring);
     }
+    /* Files dragged over the box — the composer's drop highlight. */
+    .fl-newthread-shell.fl-newthread-dropping {
+      border-style: dashed;
+      border-color: var(--fl-color-accent);
+      background: var(--fl-color-accent-muted);
+    }
     .fl-newthread-title,
     .fl-newthread-body {
       width: 100%;
@@ -1164,6 +1248,15 @@ function injectStyles(): void {
       background: var(--fl-color-surface-raised);
       color: var(--fl-color-text-secondary);
       font-size: var(--fl-text-caption-size);
+    }
+    /* An image chip is its thumbnail — the composer's 28px square. */
+    .fl-newthread-attachment-image { padding: 2px 4px 2px 2px; }
+    .fl-newthread-attachment-thumb {
+      width: 28px;
+      height: 28px;
+      object-fit: cover;
+      border-radius: var(--fl-radius-sm);
+      display: block;
     }
     .fl-newthread-attachment-name {
       overflow: hidden;

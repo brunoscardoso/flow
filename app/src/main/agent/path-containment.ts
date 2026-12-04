@@ -5,7 +5,7 @@
 // skipped there, so containment is enforced in a PreToolUse hook that fires in
 // every permission mode. This module is the pure decision it uses.
 
-import { tmpdir } from 'os'
+import { homedir, tmpdir } from 'os'
 import { posix as posixPath, win32 as win32Path, type PlatformPath } from 'path'
 
 /**
@@ -289,25 +289,167 @@ export function pathCandidates(command: string): string[] {
   // scannable — the exemption is for addresses that cannot be a file, not for
   // any token wearing a scheme.
   command = command.replace(NETWORK_URL, 'url')
-  const QUOTED = /'([^']*)'|"([^"]*)"/g
-  const unquoted: string[] = []
-  let lastIndex = 0
-  let quoted = QUOTED.exec(command)
-  while (quoted !== null) {
-    unquoted.push(command.slice(lastIndex, quoted.index))
-    const inner = quoted[1] ?? quoted[2] ?? ''
+  const { quoted, expanding, unquoted } = splitByQuoting(command) ?? splitByQuotePairs(command)
+  // A VARIABLE IN DOUBLE QUOTES IS EXPANDED by the shell, so `cp x "$HOME/y"`
+  // writes to the home folder. It used to yield no candidate at all: only a run
+  // starting with `/`, `./`, `../` or `~/` counted inside quotes. Single quotes
+  // do not expand, so `'$HOME'` stays text.
+  for (const inner of expanding) {
+    for (const found of inner.matchAll(QUOTED_VARIABLE_PATH)) targets.push(found[2])
+  }
+  for (const inner of quoted) {
     // A quoted run of slashes alone (`//` out of `sed 's/^a\/b://'`) is
     // punctuation, not the filesystem root; an unquoted `/` still counts.
     for (const found of inner.matchAll(QUOTED_PATH)) if (!/^\/+$/.test(found[2])) targets.push(found[2])
     for (const found of inner.matchAll(QUOTED_TRAVERSAL)) targets.push(found[2])
-    lastIndex = quoted.index + quoted[0].length
-    quoted = QUOTED.exec(command)
   }
-  unquoted.push(command.slice(lastIndex))
   for (const segment of unquoted) {
-    for (const found of segment.matchAll(BARE_TOKEN)) targets.push(found[1])
+    // Again per run: a substitution's code (`"$(echo $f | tr / _)"`) is only
+    // separated from its quotes here, after the whole-command pass.
+    for (const found of withoutPlanflowArguments(segment).matchAll(BARE_TOKEN)) targets.push(found[1])
   }
   return targets
+}
+
+/** The command's text, split into what is inside quotes and what is not. */
+interface QuotingSplit {
+  quoted: string[]
+  /** The double-quoted part of `quoted`: where the shell expands variables. */
+  expanding: string[]
+  unquoted: string[]
+}
+
+/**
+ * Split the command the way the shell quotes it, or null when a quote or a
+ * `$(` never closes (the caller then pairs quotes as it always did).
+ *
+ * `$( … )` INSIDE DOUBLE QUOTES IS A NEW COMMAND, WITH ITS OWN QUOTES. In
+ * `s="+$(git diff | awk '{print $1"/-"$2}')"` the `"` before `/-` opens a
+ * string inside the substitution; it does not close the outer one. Pairing
+ * quotes with a regex read it as a close, left `/-` outside every quote, and
+ * refused the command as a write to the filesystem root (2026-12-04). The
+ * substitution's own text is scanned as code (unquoted), because the shell
+ * runs it — so its paths are scanned at least as strictly as before.
+ *
+ * A QUOTED STRING OR A SUBSTITUTION STAYS PART OF ITS WORD. In the code around
+ * it, each one is replaced by a stand-in, so `"$(pwd)"/x` and `"$(pwd)/x"` stay
+ * one relative word instead of leaving `/x` behind as an absolute one. The
+ * stand-in is `_`, or nothing for an empty string (so `""/etc/x` is still
+ * `/etc/x`). It is never the quoted text: quoted text is scanned by the quoted
+ * rules, and the bare rules would read a sed expression as paths.
+ */
+function splitByQuoting(command: string): QuotingSplit | null {
+  const out: QuotingSplit = { quoted: [], expanding: [], unquoted: [] }
+  return scanCode(command, 0, out, false) === null ? null : out
+}
+
+/** What a quoted string or a substitution leaves in the word around it. */
+function standIn(inner: string): string {
+  // Never the text itself: quoted text is scanned by the quoted rules, and the
+  // bare rules would read a sed expression or a regex as paths.
+  return inner === '' ? '' : '_'
+}
+
+/** Scan code from `i` to the end, or to the `)` closing a substitution.
+ *  Returns the index after it, or null when something never closes. */
+function scanCode(command: string, start: number, out: QuotingSplit, inSubstitution: boolean): number | null {
+  let run = ''
+  let groups = 0
+  let i = start
+  while (i < command.length) {
+    const ch = command[i]
+    if (ch === '\\') {
+      run += command.slice(i, i + 2)
+      i += 2
+      continue
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      const after = scanCode(command, i + 2, out, true)
+      if (after === null) return null
+      run += '_'
+      i = after
+      continue
+    }
+    if (ch === '(') groups += 1
+    if (ch === ')') {
+      if (groups > 0) {
+        groups -= 1
+      } else if (inSubstitution) {
+        out.unquoted.push(run)
+        return i + 1
+      }
+    }
+    if (ch === "'") {
+      const close = command.indexOf("'", i + 1)
+      if (close === -1) return null
+      const inner = command.slice(i + 1, close)
+      out.quoted.push(inner)
+      run += standIn(inner)
+      i = close + 1
+      continue
+    }
+    if (ch === '"') {
+      const scanned = scanDouble(command, i + 1, out)
+      if (scanned === null) return null
+      run += standIn(scanned.text)
+      i = scanned.end
+      continue
+    }
+    run += ch
+    i += 1
+  }
+  if (inSubstitution) return null
+  out.unquoted.push(run)
+  return i
+}
+
+/** Scan a double-quoted string from just after its `"`. */
+function scanDouble(command: string, start: number, out: QuotingSplit): { text: string; end: number } | null {
+  let run = ''
+  let i = start
+  while (i < command.length) {
+    const ch = command[i]
+    if (ch === '\\') {
+      run += command.slice(i, i + 2)
+      i += 2
+      continue
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      const after = scanCode(command, i + 2, out, true)
+      if (after === null) return null
+      run += '_'
+      i = after
+      continue
+    }
+    if (ch === '"') {
+      out.quoted.push(run)
+      out.expanding.push(run)
+      return { text: run, end: i + 1 }
+    }
+    run += ch
+    i += 1
+  }
+  return null
+}
+
+/** The old pairing — each `'…'` or `"…"` by regex — for a command whose quotes
+ *  do not balance. Unreadable is never treated as clean. */
+function splitByQuotePairs(command: string): QuotingSplit {
+  const QUOTED = /'([^']*)'|"([^"]*)"/g
+  const quoted: string[] = []
+  const expanding: string[] = []
+  const unquoted: string[] = []
+  let lastIndex = 0
+  let match = QUOTED.exec(command)
+  while (match !== null) {
+    unquoted.push(command.slice(lastIndex, match.index))
+    quoted.push(match[1] ?? match[2] ?? '')
+    if (match[2] !== undefined) expanding.push(match[2])
+    lastIndex = match.index + match[0].length
+    match = QUOTED.exec(command)
+  }
+  unquoted.push(command.slice(lastIndex))
+  return { quoted, expanding, unquoted }
 }
 
 /**
@@ -402,8 +544,14 @@ export function withoutHeredocBodies(command: string): string {
 // An unbalanced quote leaves the whole command as it was: unreadable is never
 // treated as clean.
 
-/** Basenames of plan-flow's own CLI binary. */
-const PLANFLOW_CLI_HEADS = new Set(['planflow-ai', 'plan-flow'])
+/**
+ * Commands whose ARGUMENTS are never paths: plan-flow's own CLI (ids, routes,
+ * prose) and `tr`, whose operands are character sets and which reads only
+ * stdin. `tr / _` named the filesystem root to the scan, and a merge in a
+ * project folder was refused as a write outside it (2026-12-04). Redirections
+ * on these segments are still scanned.
+ */
+const PLANFLOW_CLI_HEADS = new Set(['planflow-ai', 'plan-flow', 'tr'])
 
 /** Characters that start a fresh command when they appear unquoted. */
 const UNQUOTED_SEGMENT_BREAK = new Set(['\n', ';', '|', '&', '(', ')', '{', '}'])
@@ -436,6 +584,13 @@ function unquotedSegments(command: string): Array<[number, number]> | null {
     }
     if (ch === "'" || ch === '"') {
       quote = ch
+      continue
+    }
+    // `${NAME}` is one word, not a `{ … }` group.
+    if (ch === '$' && command[i + 1] === '{') {
+      const close = command.indexOf('}', i + 2)
+      if (close === -1) return null
+      i = close
       continue
     }
     if (UNQUOTED_SEGMENT_BREAK.has(ch)) {
@@ -485,7 +640,7 @@ function planflowSegmentRemainder(segment: string): string | null {
  * the note above. Exported for the tests that pin the rule.
  */
 export function withoutPlanflowArguments(command: string): string {
-  if (!/\b(?:planflow-ai|plan-flow)\b/.test(command)) return command
+  if (!/\b(?:planflow-ai|plan-flow|tr)\b/.test(command)) return command
   const ranges = unquotedSegments(command)
   if (ranges === null) return command
   let out = ''
@@ -516,8 +671,24 @@ export function withoutPlanflowArguments(command: string): string {
  * candidates while every deeper climb was caught. The alternative takes `..`
  * (optionally slash-terminated) only when a delimiter or the end follows, so
  * an ellipsis ("wait...") stays prose: its third dot fails the lookahead.
+ *
+ * AN ABSOLUTE RUN STARTS WITH A NAME. After a leading `/`, the next character
+ * must be one a directory name starts with. In quoted text `/^<<<<<<< ours/`
+ * is an awk or sed pattern and `"/-"` is a string, and both were refused as
+ * writes outside the project during a merge (2026-12-04). Every real place
+ * outside a project (`/Users`, `/tmp`, `/etc`, `/.ssh`) still starts with a
+ * name character, so no real escape gets past.
  */
-const QUOTED_PATH = /(^|[\s(,=:'"])((?:\.{1,2}\/|~\/|\/)[^\s'"(),;|&]+|\.\.\/?(?=$|[\s'"(),;|&]))/g
+const QUOTED_PATH =
+  /(^|[\s(,=:'"])((?:\.{1,2}\/|~\/|\/(?=[A-Za-z0-9._~@+/]))[^\s'"(),;|&]+|\.\.\/?(?=$|[\s'"(),;|&]))/g
+
+/**
+ * A variable at the start of a run inside double quotes — `"$HOME"`,
+ * `"${TMPDIR}/x"` — which the shell expands before it opens anything. The run
+ * is resolved like any other target once its variable is known (see
+ * `expandLeadingVariable`); an unknown one stays a relative name.
+ */
+const QUOTED_VARIABLE_PATH = /(^|[\s(,=:'"])(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?(?:\/[^\s'"(),;|&]*)?)(?=$|[\s'"(),;|&])/g
 
 /**
  * A quoted run that CLIMBS from a bare first segment: `sub/../../etc/passwd`.
@@ -579,8 +750,14 @@ function grepReadTargets(command: string): string[] {
   const targets: string[] = []
   // A `grep` word among plan-flow CLI arguments is prose, not a grep.
   command = withoutPlanflowArguments(command)
-  for (const segment of command.split(/\|\||&&|[|;&()]/)) {
-    const tokens = [...segment.matchAll(/'([^']*)'|"([^"]*)"|([^\s'"]+)/g)].map(
+  // Split on separators OUTSIDE quotes: `grep -E "a|b" dir` is one command,
+  // and a naive split read the pattern's second half as a path to read.
+  const ranges = unquotedSegments(command)
+  const segments =
+    ranges === null ? command.split(/\|\||&&|[|;&()]/) : ranges.map(([start, end]) => command.slice(start, end))
+  for (const segment of segments) {
+    // `\"` inside a double-quoted pattern does not end it.
+    const tokens = [...segment.matchAll(/'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s'"]+)/g)].map(
       (m) => m[1] ?? m[2] ?? m[3] ?? '',
     )
     const verbAt = tokens.findIndex((token) => GREP_FAMILY.has(token))
@@ -754,7 +931,7 @@ function windowsPathArgument(token: string): string | null {
  *
  * Scanning more tokens does not over-deny by itself — a command name, a flag or
  * an in-project path all resolve INSIDE a root and are dropped downstream by
- * `targetsEscapeRoots`. What it costs is that an unrecognized command naming an
+ * `firstEscapingTarget`. What it costs is that an unrecognized command naming an
  * out-of-project ABSOLUTE path is now refused rather than waved through; that is
  * the intended trade, and the deny message says which path did it.
  */
@@ -803,6 +980,43 @@ export function bashWriteTargets(
   platform: ContainmentPlatform = process.platform,
 ): string[] {
   if (platform === 'win32') return powershellWriteTargets(command)
+  return writeTargetsIn(command, scansEveryArgument(command))
+}
+
+/**
+ * Whether the write gate scans EVERY path-like argument of this command, not
+ * only its redirections: whenever the command is not PROVABLY a pure read —
+ * the same stance the win32 branch took for review F1, applied to the branch
+ * that ships (#1647, review F2). The gate used to be "a write verb is present",
+ * and an allowlist of write verbs cannot enumerate the ways a shell writes
+ * files: `curl -o`, `wget -O`, `tar -C`, `git clone` and a
+ * `python3 -c "open(...)"` name no verb this module knew, so the scan never ran
+ * and the escape was ALLOWED — verified by executing the guard.
+ *
+ * Scanning more tokens does not over-deny by itself: a command name, a flag, a
+ * URL or an in-project path all resolve inside a root and are dropped by
+ * `firstEscapingTarget`; temp and /dev sinks stay allowed. The cost is that an
+ * unrecognized command naming an out-of-project ABSOLUTE path is refused
+ * instead of waved through — the intended trade for a containment guard.
+ *
+ * Decided on the WHOLE command, never per part, so following a `cd` cannot
+ * narrow which tokens are scanned.
+ */
+function scansEveryArgument(command: string): boolean {
+  const sedInPlace = /\bsed\b[^|;&]*(?:\s-i\b|--in-place\b)/.test(command)
+  const namesWriteVerb = sedInPlace || runsVerb(command, BASH_WRITE_VERBS)
+  // A pure read is left to `bashReadTargets`, so `cat /outside` still reports
+  // as a READ escape rather than being mislabelled a write. The grep family
+  // counts as read here (it cannot write without redirection, which is caught
+  // in `writeTargetsIn`) but is never read-scanned — see GREP_FAMILY.
+  const provablyRead =
+    !namesWriteVerb && (runsVerb(command, BASH_READ_VERBS) || runsVerb(command, GREP_FAMILY))
+  return namesWriteVerb || !provablyRead
+}
+
+/** The write targets in `text`: redirections, `tee`, `dd of=`, and — when
+ *  `everyArgument` — every path-like argument. */
+function writeTargetsIn(text: string, everyArgument: boolean): string[] {
   const targets: string[] = []
   // A path-like token (optionally quoted): a run of non-space/non-shell-meta
   // chars. Not `/`-anchored, so it captures relative targets too. The excluded
@@ -812,50 +1026,48 @@ export function bashWriteTargets(
   // Redirection: `>`/`>>`, optional leading fd digits (`1>`), optional space —
   // so both `> path` and space-less `x>path` match. fd dups don't match because
   // the target class excludes the `&` that follows `>` in `>&1`/`2>&1`.
-  for (const m of command.matchAll(new RegExp(`\\d*>>?\\s*${PATH}`, 'g'))) {
+  for (const m of text.matchAll(new RegExp(`\\d*>>?\\s*${PATH}`, 'g'))) {
     targets.push(m[2])
   }
   // tee [-a] <target>
-  for (const m of command.matchAll(new RegExp(`\\btee\\b(?:\\s+-a\\b)?\\s+${PATH}`, 'g'))) {
+  for (const m of text.matchAll(new RegExp(`\\btee\\b(?:\\s+-a\\b)?\\s+${PATH}`, 'g'))) {
     targets.push(m[2])
   }
   // dd of=<target>
-  for (const m of command.matchAll(new RegExp(`\\bof=${PATH}`, 'g'))) {
+  for (const m of text.matchAll(new RegExp(`\\bof=${PATH}`, 'g'))) {
     targets.push(m[2])
   }
-  // Every path-like argument is a candidate target whenever the command is not
-  // PROVABLY a pure read — the same stance the win32 branch took for review F1,
-  // now applied to the branch that ships (#1647, review F2). The gate used to be
-  // "a write verb is present", and an allowlist of write verbs cannot enumerate
-  // the ways a shell writes files: `curl -o`, `wget -O`, `tar -C`, `git clone`
-  // and a `python3 -c "open(...)"` name no verb this module knew, so the scan
-  // never ran and the escape was ALLOWED — verified by executing the guard.
-  //
-  // Scanning more tokens does not over-deny by itself: a command name, a flag,
-  // a URL or an in-project path all resolve inside a root and are dropped by
-  // `targetsEscapeRoots`; temp and /dev sinks stay allowed. The cost is that an
-  // unrecognized command naming an out-of-project ABSOLUTE path is refused
-  // instead of waved through — the intended trade for a containment guard.
-  const sedInPlace = /\bsed\b[^|;&]*(?:\s-i\b|--in-place\b)/.test(command)
-  const namesWriteVerb = sedInPlace || runsVerb(command, BASH_WRITE_VERBS)
-  // A pure read is left to `bashReadTargets`, so `cat /outside` still reports
-  // as a READ escape rather than being mislabelled a write. The grep family
-  // counts as read here (it cannot write without redirection, which is caught
-  // above) but is never read-scanned — see GREP_FAMILY.
-  const provablyRead =
-    !namesWriteVerb && (runsVerb(command, BASH_READ_VERBS) || runsVerb(command, GREP_FAMILY))
-  if (namesWriteVerb || !provablyRead) {
-    targets.push(...pathCandidates(command))
-  }
+  if (everyArgument) targets.push(...pathCandidates(withoutAssignmentsAndProgram(withoutPlanflowArguments(text))))
   return targets
 }
 
 /**
- * True when a Bash command writes to a path OUTSIDE every root (and not to an
- * allowed temp/`/dev` sink). Relative targets resolve against the primary root
- * (cwd = roots[0]), mirroring `editEscapesRoots`, so `../sibling` is normalized
- * and caught. With no roots, nothing is enforced.
+ * One part of a command without what cannot be a target: its leading
+ * `NAME=value` words (with `export`), and the program it runs when that is
+ * named by a path (`$NODE`, `/x/bin/uv`, `./run.sh`). An assignment writes
+ * nothing — the variable is checked wherever it is used as a target — and a
+ * program is run, not written. Redirections are scanned from the whole part
+ * elsewhere, so nothing written is dropped. A part that is a command by NAME
+ * (`tr`, `cp`) keeps its head: other rules read it. Callers drop plan-flow's
+ * and `tr`'s arguments FIRST, while their head is still there to be seen.
  */
+function withoutAssignmentsAndProgram(text: string): string {
+  const words = shellWords(text)
+  let index = 0
+  while (index < words.length && LEADING_KEYWORDS.has(words[index])) index += 1
+  if (words[index] === 'export') index += 1
+  while (
+    index < words.length &&
+    (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index]) || COMMAND_PREFIXES.has(words[index]))
+  ) {
+    index += 1
+  }
+  const head = words[index]
+  if (head !== undefined && /^[$/.~]/.test(head) && !REDIRECTION_TOKEN.test(head)) index += 1
+  if (index === 0) return text
+  return ` ${words.slice(index).join(' ')} `
+}
+
 /**
  * READ-target path tokens in a Bash command (best-effort), when a path-argument
  * read verb is present (#503). Mirrors bashWriteTargets' arg scan: every path-like
@@ -867,13 +1079,17 @@ export function bashReadTargets(
   platform: ContainmentPlatform = process.platform,
 ): string[] {
   if (platform === 'win32') return powershellReadTargets(command)
+  return readTargetsIn(command, runsVerb(command, GREP_FAMILY), runsVerb(command, BASH_READ_VERBS))
+}
+
+/** The read targets in `text`, with the verb gates decided on the whole command. */
+function readTargetsIn(text: string, grepScan: boolean, everyArgument: boolean): string[] {
   const targets: string[] = []
   // grep-family reads are scanned positionally — pattern skipped, path
   // arguments checked (#1672) — because the whole-token scan below would
   // false-positive on slash-bearing patterns.
-  if (runsVerb(command, GREP_FAMILY)) targets.push(...grepReadTargets(command))
-  if (!runsVerb(command, BASH_READ_VERBS)) return targets
-  targets.push(...pathCandidates(command))
+  if (grepScan) targets.push(...grepReadTargets(text))
+  if (everyArgument) targets.push(...pathCandidates(withoutAssignmentsAndProgram(withoutPlanflowArguments(text))))
   return targets
 }
 
@@ -895,45 +1111,289 @@ export function bashReadEscape(
   platform: ContainmentPlatform = process.platform,
   allowance: ReadAllowance = {},
 ): string | null {
-  return firstEscapingTarget(bashReadTargets(command, platform), command, roots, platform, (abs) =>
-    readAllowedOutside(abs, allowance, platform),
-  )
+  const allowed = (abs: string): boolean => readAllowedOutside(abs, allowance, platform)
+  if (platform !== 'win32' && roots.length > 0) {
+    const parts = partsInContext(command, roots[0], allowance.exists)
+    if (parts !== null) {
+      const grepScan = runsVerb(command, GREP_FAMILY)
+      const everyArgument = runsVerb(command, BASH_READ_VERBS)
+      for (const part of parts) {
+        const targets = readTargetsIn(part.text, grepScan, everyArgument)
+        const hit = firstEscapingTarget(targets, command, roots, platform, allowed, part)
+        if (hit !== null) return hit
+      }
+      return null
+    }
+  }
+  return firstEscapingTarget(bashReadTargets(command, platform), command, roots, platform, allowed, fallbackContext(roots, platform))
 }
 
+/**
+ * True when a Bash command writes to a path OUTSIDE every root (and not to an
+ * allowed temp/`/dev` sink). Relative targets resolve from the folder the
+ * command is in at that point: the primary root, or where a `cd` earlier in
+ * the same command moved it, and a leading variable is expanded when its value
+ * is known (see `partsInContext`). With no roots, nothing is
+ * enforced.
+ */
 export function bashWriteEscapesRoots(
   command: string,
   roots: readonly string[],
   platform: ContainmentPlatform = process.platform,
+  exists?: (abs: string) => boolean,
+  sessionConfigDir?: string,
 ): boolean {
-  return targetsEscapeRoots(bashWriteTargets(command, platform), command, roots, platform)
+  return bashWriteEscape(command, roots, platform, exists, sessionConfigDir) !== null
 }
 
-/** The ONE resolution rule both directions share (allowed-pattern #14): resolve
- *  relatives against the primary root, skip the always-allowed sinks, and treat
- *  an unresolvable Windows shape as an escape rather than as contained. */
-function targetsEscapeRoots(
-  targets: readonly string[],
+/**
+ * The first path a Bash command writes outside every root, or null.
+ *
+ * The session's OWN files — its saved tool output and its plan file, under
+ * `sessionConfigDir` — are not outside it. `sed -n 30,90p $F` on a saved
+ * result is scanned as a write (`sed` is not a known read), and once `$F` was
+ * expanded it was refused for a file the session wrote itself (2026-12-04).
+ */
+export function bashWriteEscape(
   command: string,
   roots: readonly string[],
-  platform: ContainmentPlatform,
-): boolean {
-  return firstEscapingTarget(targets, command, roots, platform) !== null
+  platform: ContainmentPlatform = process.platform,
+  exists?: (abs: string) => boolean,
+  sessionConfigDir?: string,
+): string | null {
+  const allowed =
+    sessionConfigDir === undefined
+      ? undefined
+      : (abs: string): boolean => isSessionOwnFile(abs, sessionConfigDir, platform)
+  if (platform !== 'win32' && roots.length > 0) {
+    const parts = partsInContext(command, roots[0], exists)
+    if (parts !== null) {
+      const everyArgument = scansEveryArgument(command)
+      for (const part of parts) {
+        const hit = firstEscapingTarget(writeTargetsIn(part.text, everyArgument), command, roots, platform, allowed, part)
+        if (hit !== null) return hit
+      }
+      return null
+    }
+  }
+  return firstEscapingTarget(bashWriteTargets(command, platform), command, roots, platform, allowed, fallbackContext(roots, platform))
+}
+
+// ── Where a relative path is resolved: the folder `cd` moved to ─────────────
+//
+// THE SHELL RESOLVES `../x` FROM WHERE IT IS, NOT FROM THE PROJECT ROOT. This
+// resolved every relative token from the primary root, so
+//
+//     cd core/.git/remerge-tmp/res && git merge-file f ../theirs/f
+//
+// read `../theirs/f` as a sibling of the project and refused a merge that
+// never left `core` (2026-12-04). The same rule was also wrong in the
+// dangerous direction: `cd /etc && touch passwd` resolved `passwd` inside the
+// project and was ALLOWED. Following the `cd` fixes both.
+//
+// Only a `cd` that moves THIS shell counts: not one inside `( … )` or `$( … )`
+// (a subshell, whose folder is dropped at `)`), not one in a pipeline and not
+// one sent to the background. A `cd` to a place this cannot know (`cd`,
+// `cd -`, `cd $DIR`, `cd ~/x`) goes back to the primary root, which is what
+// every relative token resolved against before.
+//
+// ONLY A `cd` THAT CAN SUCCEED IS FOLLOWED. A `cd` into a folder that does not
+// exist fails, and after a `;` the shell carries on where it was — so
+// `cd <root>/nope; rm -rf ../../x` would run from the root while this
+// resolved it from `nope`. A destination is followed only when `exists` says
+// it is there; with no `exists` (a caller that cannot look), no `cd` is
+// followed and every relative token resolves from the primary root as before.
+
+// VARIABLES ARE EXPANDED WHEN THEIR VALUE IS KNOWN. `echo x > $HOME/x` writes
+// to the home folder, and this read `$HOME` as a folder NAME inside the
+// project and allowed it — on every build before 2026-12-04. Known values are
+// the session's own (`HOME`, `TMPDIR`, `PWD`) and assignments made earlier in
+// the same command (`T=/x/y; rm -rf $T`), followed in shell order with the
+// same subshell, pipeline and background rules as `cd`. A value this cannot
+// know — a loop variable, a `$( … )` result, `read` input — stays what it
+// always was here: a name, resolved from the folder the command is in. Denying
+// every unknown variable would refuse `for f in …; do cp $f …`, the ordinary
+// shape of a loop, and the merge that started this.
+
+/** One part of a command, the folder it runs in and the variables it knows. */
+interface PartInContext {
+  text: string
+  cwd: string
+  vars: ReadonlyMap<string, string>
+}
+
+/** The variables a session knows without running anything. */
+function sessionVariables(cwd: string): Map<string, string> {
+  return new Map([
+    ['HOME', homedir()],
+    ['TMPDIR', tmpdir()],
+    ['PWD', cwd],
+  ])
+}
+
+/** The context the whole-command fallback resolves in: the primary root and
+ *  the session's own variables. None on win32, whose own checks treat a
+ *  variable as unsafe. */
+function fallbackContext(roots: readonly string[], platform: ContainmentPlatform): PartInContext | undefined {
+  if (platform === 'win32' || roots.length === 0) return undefined
+  return { text: '', cwd: roots[0], vars: sessionVariables(roots[0]) }
+}
+
+/**
+ * `$NAME…` or `${NAME}…` with the variable replaced, when its value is known;
+ * the token unchanged otherwise.
+ */
+export function expandLeadingVariable(token: string, vars: ReadonlyMap<string, string>): string {
+  const match = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(token)
+  if (match === null) return token
+  const value = vars.get(match[1] ?? match[2] ?? '')
+  return value === undefined ? token : value + token.slice(match[0].length)
+}
+
+/**
+ * The command's parts, each with the folder it runs in and the variables it
+ * knows — or null when neither a `cd` nor a variable makes that matter, so the
+ * caller resolves from the primary root as always.
+ */
+export function partsInContext(
+  command: string,
+  primary: string,
+  exists?: (abs: string) => boolean,
+): PartInContext[] | null {
+  const hasCd = exists !== undefined && /(?:^|[\s;&|(){}])cd(?:\s|$)/.test(command)
+  const hasVariable = /\$\{?[A-Za-z_]/.test(command)
+  if (!hasCd && !hasVariable) return null
+  const body = withoutHeredocBodies(command)
+  const ranges = unquotedSegments(body)
+  if (ranges === null) return null
+  const parts: PartInContext[] = []
+  const saved: Array<{ cwd: string; vars: ReadonlyMap<string, string> }> = []
+  let cwd = primary
+  let vars: ReadonlyMap<string, string> = sessionVariables(primary)
+  for (const [start, end] of ranges) {
+    const text = body.slice(start, end)
+    parts.push({ text, cwd, vars })
+    const inThisShell = runsInThisShell(body, start, end)
+    const destination = cdDestination(text, vars)
+    if (destination !== undefined) {
+      if (inThisShell && exists !== undefined) {
+        if (destination === null) {
+          cwd = primary
+        } else {
+          const next = posixPath.resolve(cwd, destination)
+          // A folder that is not there: the `cd` fails and the shell stays put.
+          if (exists(next)) cwd = next
+        }
+        vars = new Map(vars).set('PWD', cwd)
+      }
+    } else if (inThisShell) {
+      vars = withAssignments(text, vars)
+    }
+    const after = body[end]
+    if (after === '(') saved.push({ cwd, vars })
+    if (after === ')') {
+      const back = saved.pop()
+      cwd = back?.cwd ?? primary
+      vars = back?.vars ?? sessionVariables(primary)
+    }
+  }
+  return parts
+}
+
+/**
+ * Where a `cd` part goes: the folder, null when this cannot know it, and
+ * undefined when the part is not a `cd` at all.
+ */
+function cdDestination(text: string, vars: ReadonlyMap<string, string>): string | null | undefined {
+  const words = shellWords(text.trim())
+  if (words[0] !== 'cd') return undefined
+  if (words.length !== 2) return null
+  const unquoted = expandLeadingVariable(unquote(words[1]), vars)
+  if (unquoted === '' || unquoted === '-' || unquoted.startsWith('~')) return null
+  if (/[$`*?\\[\]{}]/.test(unquoted)) return null
+  return unquoted
+}
+
+/** A word without the one pair of quotes around all of it, if it has them. */
+function unquote(word: string): string {
+  return word.length >= 2 && (word[0] === "'" || word[0] === '"') && word[word.length - 1] === word[0]
+    ? word.slice(1, -1)
+    : word
+}
+
+/** Shell keywords that can open a part before its first real word. */
+const LEADING_KEYWORDS = new Set(['do', 'then', 'else', '{', '!'])
+
+/**
+ * The variables after one part runs: `NAME=value` parts (or `export …`) set
+ * what they assign when the value is knowable and forget it when not; `for
+ * NAME in` and `read NAME` forget theirs. Anything else changes nothing.
+ */
+function withAssignments(
+  text: string,
+  vars: ReadonlyMap<string, string>,
+): ReadonlyMap<string, string> {
+  const words = shellWords(text.trim())
+  let index = 0
+  while (index < words.length && LEADING_KEYWORDS.has(words[index])) index += 1
+  const rest = words.slice(index)
+  if (rest.length === 0) return vars
+  const next = new Map(vars)
+  if (rest[0] === 'for' && rest[1] !== undefined) {
+    next.delete(rest[1])
+    return next
+  }
+  if (rest[0] === 'read') {
+    for (const word of rest.slice(1)) if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) next.delete(word)
+    return next
+  }
+  const assignments = rest[0] === 'export' ? rest.slice(1) : rest
+  if (assignments.length === 0) return vars
+  // `FOO=1 cmd` sets FOO for `cmd` alone; only a part made of assignments
+  // changes the shell's own variables.
+  if (!assignments.every((word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word))) return vars
+  for (const word of assignments) {
+    const equals = word.indexOf('=')
+    const name = word.slice(0, equals)
+    const value = expandLeadingVariable(unquote(word.slice(equals + 1)), next)
+    // A value still holding an expansion, or nothing at all, is not known.
+    if (value === '' || /[$`]/.test(value)) next.delete(name)
+    else next.set(name, value)
+  }
+  return next
+}
+
+/** True when the part at [start, end) runs in this shell: not piped, not backgrounded. */
+function runsInThisShell(body: string, start: number, end: number): boolean {
+  const after = body[end]
+  const before = start > 0 ? body[start - 1] : undefined
+  if (after === '|' && body[end + 1] !== '|') return false
+  if (before === '|' && body[start - 2] !== '|') return false
+  if (after === '&' && body[end + 1] !== '&') return false
+  return true
 }
 
 /** The first target outside every root (as the shell resolves it), or null.
- *  `allowedOutside` lets a READ check pass places only reads may go. */
+ *  `allowedOutside` lets a READ check pass places only reads may go. A target
+ *  is resolved in `context`: its leading variable expanded when known, then
+ *  taken from the folder the command is in — the primary root unless a `cd`
+ *  moved it. This is the ONE resolution rule both directions share
+ *  (allowed-pattern #14): skip the always-allowed sinks, and treat an
+ *  unresolvable Windows shape as an escape rather than as contained. */
 function firstEscapingTarget(
   targets: readonly string[],
   command: string,
   roots: readonly string[],
   platform: ContainmentPlatform,
   allowedOutside: (abs: string) => boolean = () => false,
+  context?: PartInContext,
 ): string | null {
-  if (!command || roots.length === 0) return null
-  const primary = roots[0]
+  const base = context?.cwd ?? roots[0]
+  if (!command || roots.length === 0 || base === undefined) return null
   for (const target of targets) {
     if (platform === 'win32' && windowsPathUnsafeReason(target) !== null) return target
-    const abs = resolveTarget(target, primary, platform)
+    const expanded = context === undefined ? target : expandLeadingVariable(target, context.vars)
+    const abs = resolveTarget(expanded, base, platform)
     if (isAllowedOutsideWriteTarget(abs, platform)) continue
     if (roots.some((root) => isInside(root, abs, platform))) continue
     if (allowedOutside(abs)) continue
@@ -961,6 +1421,24 @@ function firstEscapingTarget(
 /** Program folders a read may look in. Not `/etc`, not `/Users`, not `/var`. */
 const SYSTEM_READ_DIRS = ['/usr', '/bin', '/sbin', '/opt/homebrew']
 
+/**
+ * The person's own program folders, under their home: where node, uv, python
+ * and rust toolchains live when they are not installed system-wide. They hold
+ * programs, never a project, so a read may look in them exactly as it may in
+ * `/usr` — `ls -d` on a version folder under `$HOME/.nvm` is how an agent finds node.
+ */
+const USER_PROGRAM_DIRS = [
+  '.nvm', '.volta', '.pyenv', '.rbenv', '.rustup', '.cargo/bin', '.bun/bin', '.deno/bin', '.local/bin',
+  // Browsers Playwright downloaded for end-to-end tests.
+  'Library/Caches/ms-playwright',
+]
+
+function isProgramFolder(abs: string, platform: ContainmentPlatform): boolean {
+  if (SYSTEM_READ_DIRS.some((dir) => isInside(dir, abs, platform))) return true
+  const home = homedir()
+  return USER_PROGRAM_DIRS.some((dir) => isInside(posixPath.join(home, dir), abs, platform))
+}
+
 export interface ReadAllowance {
   /** The session's CLAUDE_CONFIG_DIR — its saved tool output and plan file. */
   sessionConfigDir?: string
@@ -974,7 +1452,7 @@ export function readAllowedOutside(
   allowance: ReadAllowance,
   platform: ContainmentPlatform = process.platform,
 ): boolean {
-  if (platform !== 'win32' && SYSTEM_READ_DIRS.some((dir) => isInside(dir, abs, platform))) return true
+  if (platform !== 'win32' && isProgramFolder(abs, platform)) return true
   if (allowance.sessionConfigDir !== undefined && isSessionOwnFile(abs, allowance.sessionConfigDir, platform)) return true
   if (allowance.exists !== undefined && !couldBeRead(abs, allowance.exists, platform)) return true
   return false
@@ -1196,7 +1674,7 @@ export function bashContainmentCheck(
       }
     }
   }
-  if (bashWriteEscapesRoots(command, roots, platform)) {
+  if (bashWriteEscapesRoots(command, roots, platform, allowance.exists, allowance.sessionConfigDir)) {
     return {
       deny: true,
       reason: `Blocked: this shell command writes outside ${scope}. A session is strict to its own project (#62).`,

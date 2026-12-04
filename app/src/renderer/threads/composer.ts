@@ -76,20 +76,22 @@ import {
   attachmentDataUrl,
   removeAttachment,
 } from './attachment-chips'
-import {
-  attachmentId,
-  MAX_ATTACHMENTS_PER_MESSAGE,
-  validateAttachment,
-} from './image-attachment'
+import { MAX_ATTACHMENTS_PER_MESSAGE } from './image-attachment'
 import type { MessageAttachmentInput, RuntimeContextChoice } from '../../shared/ipc-contract'
 import { attachedWhileHiddenToast } from './attach-feedback'
-import { harSummaryText, readHar } from '../../shared/har-summary'
+import { rejectReasonMessage } from './text-file-attach'
 import {
-  classifyAttachment,
-  rejectReasonMessage,
-  type AttachClass,
-  type AttachRejectReason,
-} from './text-file-attach'
+  ATTACH_ACCEPT,
+  attachmentFilesFromDataTransfer,
+  batchIsEmpty,
+  dragHasFiles,
+  readHarFileChip,
+  readImageAttachment,
+  readTextFileChip,
+  splitAttachmentFiles,
+  type AttachmentBatch,
+  type RejectedFile,
+} from './attachment-ingest'
 import {
   DRAFT_STORE_KEY,
   draftFor,
@@ -637,8 +639,7 @@ export class Composer {
     // `.har` last, and by extension: the OS reports a recording's type
     // inconsistently (application/json on one platform, empty on another), so
     // the name is what makes it pickable at all.
-    fileInput.accept =
-      'image/*,.md,.markdown,.txt,.log,.json,.jsonl,.yaml,.yml,.toml,.csv,.xml,.html,.css,.js,.mjs,.cjs,.ts,.tsx,.jsx,.py,.go,.rs,.rb,.java,.sh,.sql,.har'
+    fileInput.accept = ATTACH_ACCEPT
     fileInput.multiple = true
     fileInput.hidden = true
     fileInput.addEventListener('change', () => {
@@ -1757,15 +1758,8 @@ export class Composer {
    * can silently swallow a file again. Returns whether the batch carried
    * anything at all (the paste/drop callers preventDefault on true).
    */
-  #ingestAttachmentFiles(split: ReturnType<typeof splitAttachmentFiles>): boolean {
-    if (
-      split.images.length === 0 &&
-      split.texts.length === 0 &&
-      split.hars.length === 0 &&
-      split.rejected.length === 0
-    ) {
-      return false
-    }
+  #ingestAttachmentFiles(split: AttachmentBatch): boolean {
+    if (batchIsEmpty(split)) return false
     if (split.images.length > 0) void this.#addImageFiles(split.images)
     if (split.texts.length > 0) void this.#addTextFiles(split.texts)
     if (split.hars.length > 0) void this.#addHarFiles(split.hars)
@@ -1774,85 +1768,32 @@ export class Composer {
   }
 
   /**
-   * Attach a network recording by READING it, not by pasting it.
-   *
-   * A HAR is a few hundred structured records, not a long document: a real
-   * capture runs 1–22 MB and the questions people open one to ask — what
-   * failed, what was slow, who was talked to — fit in a few kilobytes. So the
-   * chip carries the SUMMARY, and the recording itself stays on disk.
-   *
-   * `file.path` is Electron's, and it is the whole reason the summary can point
-   * anywhere: a browser File has no path, but this is a desktop app and the
-   * person picked a real file. Absent (a paste, or a stripped build) simply
-   * means the summary says nothing about where the rest is.
+   * Attach network recordings by their summary, never pasted whole — the
+   * reading rules are `readHarFileChip`'s (attachment-ingest.ts).
    */
   async #addHarFiles(files: readonly File[]): Promise<void> {
-    const skipped: { name: string; reason: AttachRejectReason }[] = []
-    for (const file of files) {
-      let text: string
-      try {
-        text = await file.text()
-      } catch (error) {
-        console.warn(`flow: could not read attached recording ${file.name}`, error)
-        skipped.push({ name: file.name, reason: 'unreadable' })
-        continue
-      }
-      const parsed = readHar(text)
-      if (!parsed.ok) {
-        // Named for what it is, not for what the parser said: the reader knows
-        // they attached a .har, so "this is not JSON" is the useful half.
-        console.warn(`flow: ${file.name} is not a HAR — ${parsed.reason}`)
-        skipped.push({ name: file.name, reason: 'har-unreadable' })
-        continue
-      }
-      const filePath = (file as File & { path?: string }).path ?? null
-      const summary = harSummaryText({
-        fileName: file.name,
-        ...(filePath === null ? {} : { filePath }),
-        byteSize: file.size,
-        summary: parsed,
-      })
-      this.#setContextChips(
-        addContextChip(this.#contextChips, {
-          id: contextChipId('file', summary),
-          source: 'file',
-          label: file.name,
-          text: summary,
-        }),
-      )
-    }
-    this.#notifyRejectedAttachments(skipped)
-    this.#syncEnabled()
-    this.#textarea.focus()
+    await this.#addFileChips(files, readHarFileChip)
   }
 
-  /** Fold text files (.md etc., #772) into context chips — content travels in
-   *  the message as labeled fenced blocks, exactly like terminal selections.
-   *  Files that yield nothing (whitespace-only, unreadable) are refused OUT
-   *  LOUD (#1086) — a bare skip left the user believing the attach worked. */
+  /** Fold text files (.md etc., #772) into context chips — the content travels
+   *  in the message as labelled fenced blocks, like terminal selections. */
   async #addTextFiles(files: readonly File[]): Promise<void> {
-    const skipped: { name: string; reason: AttachRejectReason }[] = []
+    await this.#addFileChips(files, readTextFileChip)
+  }
+
+  /** Read each file into a chip; every refusal reaches the notice (#1086). */
+  async #addFileChips(
+    files: readonly File[],
+    read: typeof readTextFileChip,
+  ): Promise<void> {
+    const skipped: RejectedFile[] = []
     for (const file of files) {
-      let text: string
-      try {
-        text = await file.text()
-      } catch (error) {
-        console.warn(`flow: could not read attached file ${file.name}`, error)
-        skipped.push({ name: file.name, reason: 'unreadable' })
+      const result = await read(file)
+      if (!result.ok) {
+        skipped.push(result.refused)
         continue
       }
-      if (text.trim().length === 0) {
-        skipped.push({ name: file.name, reason: 'text-empty' })
-        continue
-      }
-      this.#setContextChips(
-        addContextChip(this.#contextChips, {
-          id: contextChipId('file', text),
-          source: 'file',
-          label: file.name,
-          text,
-        }),
-      )
+      this.#setContextChips(addContextChip(this.#contextChips, result.chip))
     }
     this.#notifyRejectedAttachments(skipped)
     this.#syncEnabled()
@@ -1860,9 +1801,7 @@ export class Composer {
   }
 
   /** Loud (never silent) feedback for refused attachment files (#772/#1086). */
-  #notifyRejectedAttachments(
-    rejected: readonly { name: string; reason: AttachRejectReason }[],
-  ): void {
+  #notifyRejectedAttachments(rejected: readonly RejectedFile[]): void {
     for (const file of rejected) {
       document.dispatchEvent(
         new CustomEvent('flow:notify', {
@@ -1883,16 +1822,16 @@ export class Composer {
     // raises ONE aggregated notice, not two identical toasts (#649).
     let capRejected = 0
     for (const file of files) {
-      const validation = validateAttachment({ mediaType: file.type, byteSize: file.size })
-      if (!validation.ok) {
-        this.#toastAttachedIfHidden(validation.reason)
+      const read = await readImageAttachment(file)
+      if (!read.ok) {
+        this.#toastAttachedIfHidden(read.reason)
         document.dispatchEvent(
           new CustomEvent('flow:notify', {
             detail: {
               kind: 'state-change',
               rootId: '',
               title: 'Could not attach image',
-              body: validation.reason,
+              body: read.reason,
               level: 'error',
               timestamp: new Date().toISOString(),
             },
@@ -1900,14 +1839,7 @@ export class Composer {
         )
         continue
       }
-      const dataBase64 = await fileToBase64(file)
-      const input: MessageAttachmentInput = {
-        id: attachmentId(file.type, file.size, dataBase64.slice(0, 32)),
-        mediaType: file.type,
-        fileName: file.name || 'image',
-        byteSize: file.size,
-        dataBase64,
-      }
+      const input = read.item
       const { list, outcome } = addAttachmentWithOutcome(this.#attachments, input)
       this.#setAttachments(list)
       if (outcome === 'cap-reached') capRejected += 1
@@ -2700,59 +2632,10 @@ function asEffort(value: string): EffortLevel {
   return isEffort(value) ? value : DEFAULT_EFFORT
 }
 
-// ── Image-attachment helpers (#456) ─────────────────────────────────────────
-
-/** Split a File batch into image / text / rejected buckets (#772). Rejected
- *  files carry the refusal reason the notifier will voice (#1086). */
-function splitAttachmentFiles(files: readonly File[]): {
-  images: File[]
-  texts: File[]
-  /** Network recordings — summarised on read, never pasted whole. */
-  hars: File[]
-  rejected: { name: string; reason: AttachRejectReason }[]
-} {
-  const images: File[] = []
-  const texts: File[] = []
-  const hars: File[] = []
-  const rejected: { name: string; reason: AttachRejectReason }[] = []
-  for (const file of files) {
-    const cls: AttachClass = classifyAttachment(file.name, file.type, file.size)
-    if (cls === 'image') images.push(file)
-    else if (cls === 'text') texts.push(file)
-    else if (cls === 'har') hars.push(file)
-    else rejected.push({ name: file.name, reason: cls })
-  }
-  return { images, texts, hars, rejected }
-}
-
-/** splitAttachmentFiles over a DataTransfer's files (paste/drop ingress). */
-function attachmentFilesFromDataTransfer(data: DataTransfer | null): ReturnType<typeof splitAttachmentFiles> {
-  return splitAttachmentFiles(data ? [...data.files] : [])
-}
-
-/** Whether a drag carries files (vs. plain text/selection). */
-function dragHasFiles(data: DataTransfer | null): boolean {
-  return data != null && Array.from(data.types).includes('Files')
-}
-
 /** Whether a file-change batch touches `.claude/commands/` — the /-skill
  *  source of truth (#1123). Separator-agnostic (paths come from main). */
 function touchesClaudeCommands(changes: readonly { path: string }[]): boolean {
   return changes.some((change) => change.path.replace(/\\/g, '/').includes('.claude/commands'))
-}
-
-/** Read a File's bytes as base64 (no data: prefix). */
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onerror = () => reject(reader.error ?? new Error('read failed'))
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : ''
-      // data:<type>;base64,<payload> → strip the prefix.
-      resolve(result.slice(result.indexOf(',') + 1))
-    }
-    reader.readAsDataURL(file)
-  })
 }
 
 // ── Styles (light DOM) ─────────────────────────────────────────────────────
