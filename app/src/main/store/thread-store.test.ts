@@ -2216,3 +2216,37 @@ describe('ThreadStore.listConnectorToolUse', () => {
     expect(store.listConnectorToolUse(ROOT_A, 1)).toHaveLength(1)
   })
 })
+
+describe('ThreadStore worktree placement (v44)', () => {
+  let tempDir: string
+  let db: FlowDatabase
+  let store: ThreadStore
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'flow-thread-store-placement-'))
+    db = openDatabase(join(tempDir, 'flow.sqlite'))
+    store = new ThreadStore(db)
+  })
+  afterEach(() => {
+    db.close()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  it('reads null for a new thread and for an unknown one — nobody chose a copy', () => {
+    const thread = store.createThread({ projectRoot: ROOT_A })
+    expect(store.getWorktreePlacement(thread.id)).toBeNull()
+    expect(store.getWorktreePlacement('nope')).toBeNull()
+  })
+
+  it('stores each answer, the last one winning', () => {
+    const thread = store.createThread({ projectRoot: ROOT_A })
+    store.setWorktreePlacement(thread.id, 'project')
+    expect(store.getWorktreePlacement(thread.id)).toBe('project')
+    store.setWorktreePlacement(thread.id, 'own')
+    expect(store.getWorktreePlacement(thread.id)).toBe('own')
+  })
+
+  it('refuses an unknown thread rather than writing nothing quietly', () => {
+    expect(() => store.setWorktreePlacement('nope', 'own')).toThrow(/unknown thread/)
+  })
+})

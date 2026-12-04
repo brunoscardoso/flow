@@ -1069,6 +1069,21 @@ export const MIGRATIONS: Migration[] = [
     compatibleDownTo: 35,
     up: `ALTER TABLE threads ADD COLUMN connectors_off TEXT;`,
   },
+  {
+    // WHERE A PERSON SAID THIS CONVERSATION WORKS: 'own' (a checkout of its
+    // own) or 'project' (the project's folder). NULL = nobody chose a checkout,
+    // which reads exactly like 'project'. Without it, a thread started with the
+    // worktree switch off was indistinguishable from one whose checkout had not
+    // been cut yet, so its SECOND message cut one from the base branch and
+    // moved the work away from the branch the person was on (2026-12-04).
+    // ThreadStore.setWorktreePlacement is the only writer.
+    // ADDITIVE (one nullable column): an older build never reads it and its
+    // INSERTs name their columns, so the v35 floor carries forward.
+    version: 44,
+    description: 'threads.worktree_placement — whether a person chose a checkout of its own',
+    compatibleDownTo: 35,
+    up: `ALTER TABLE threads ADD COLUMN worktree_placement TEXT;`,
+  },
 ]
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0

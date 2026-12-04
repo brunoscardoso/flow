@@ -142,9 +142,10 @@ describe('the shipped ladder', () => {
   // follow the same rule: additive, floored at v35. So does v41
   // (threads.autopilot — autopilot chosen per conversation, default off), and
   // v42 (threads.run_tweaks — a conversation's own Run setup tweaks, nullable),
-  // and v43 (threads.connectors_off — the connectors a chat turned off, nullable).
-  it('tops out at v43, floored at v35 for the installed pre-rename build', () => {
-    expect(LATEST_SCHEMA_VERSION).toBe(43)
+  // v43 (threads.connectors_off — the connectors a chat turned off, nullable),
+  // and v44 (threads.worktree_placement — whether a person chose a copy, nullable).
+  it('tops out at v44, floored at v35 for the installed pre-rename build', () => {
+    expect(LATEST_SCHEMA_VERSION).toBe(44)
   })
 
   // Workspaces (plan_workspaces-knowledge-hub, Phase 4) deliberately added NO
@@ -156,7 +157,7 @@ describe('the shipped ladder', () => {
     try {
       const db = openDatabase(join(dir, 'fresh.db'))
       try {
-        expect(versionOf(db)).toBe(43)
+        expect(versionOf(db)).toBe(44)
         const tables = (
           db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
         ).map((row) => row.name)
@@ -216,7 +217,7 @@ describe('the shipped ladder', () => {
     try {
       const db = openDatabase(join(dir, 'fresh.db'))
       try {
-        expect(versionOf(db)).toBe(43)
+        expect(versionOf(db)).toBe(44)
         expect(readCompatibleFloor(db)).toBe(35)
         const tables = (
           db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
