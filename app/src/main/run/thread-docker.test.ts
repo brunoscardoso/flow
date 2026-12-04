@@ -8,6 +8,7 @@ import { LABEL_PROJECT, LABEL_THREAD, projectDataSlug, threadComposeOverride } f
 import type { DockerRunner, DockerRunResult } from './docker-runner'
 import { GUARD_REFUSAL } from './migration-guard'
 import { imageKeyOf } from './image-cache'
+import { containersAllOf } from './compose-thread-store'
 import {
   commandLine,
   composeCreateArgs,
@@ -20,6 +21,7 @@ import {
   createFailureDetail,
   buildFailedSentence,
   composeBaseArgs,
+  composeLogsArgs,
   dependentsIn,
   buildableIn,
   containerReady,
@@ -27,6 +29,11 @@ import {
   needsFailedSentence,
   commandCore,
   coverLocalSteps,
+  dependencyOrder,
+  HEALTH_FORMAT,
+  outOfMemorySentence,
+  troubleOf,
+  type ServiceHealthChange,
   dockerStepsFor,
   foldHandMadeSteps,
   serviceCommandsFrom,
@@ -38,6 +45,7 @@ import {
   shellQuote,
   type ComposeTarget,
   type DockerGroupPlan,
+  PORT_RELEASE_WAIT_MS,
 } from './thread-docker'
 
 const THREAD = '3f2a9c1e-77b0-4d2e-9a10-5b6c7d8e9f00'
@@ -131,6 +139,9 @@ const AVAILABLE: Record<string, Answer> = {
 const liveKey = (slug: string): string => `ps --filter label=${LABEL_PROJECT}=${slug} --format {{.Label "${LABEL_THREAD}"}}`
 const volumesKey = (slug: string, threadId: string): string =>
   `volume ls --filter label=${LABEL_PROJECT}=${slug} --filter label=${LABEL_THREAD}=${threadId} --format {{.Name}}\t{{.Label "dev.planflow.volume"}}\t{{.Label "${LABEL_THREAD}"}}`
+
+/** Whose containers are in a project, running or not — one label per line. */
+const ownersKey = (slug: string): string => `ps --all --filter label=${LABEL_PROJECT}=${slug} --format {{.Label "${LABEL_THREAD}"}}`
 
 const containersKey = (slug: string, threadId: string): string =>
   `ps --all --filter label=${LABEL_PROJECT}=${slug} --filter label=${LABEL_THREAD}=${threadId} --format {{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}`
@@ -295,6 +306,46 @@ describe('the group steps', () => {
     ])
     expect(steps[1]!.command).toContain('up --no-recreate db')
     expect(steps[1]!.cwd).toBe(CHECKOUT)
+    // No service depends on another, so every tab starts at once, as before.
+    expect(steps.map((s) => s.start)).toEqual(['now', 'now'])
+  })
+
+  it('starts a dependency before its dependents, one after another, so two tabs never start one container', () => {
+    // User report 2026-12-03: the core tab's `up` started postgres while the
+    // postgres tab did too — "ports are not available … address already in use".
+    const text = [
+      'services:',
+      '  web:',
+      '    image: node:20',
+      '    depends_on:',
+      '      core:',
+      '        condition: service_healthy',
+      '      db:',
+      '        condition: service_healthy',
+      '  core:',
+      '    image: example/core',
+      '    depends_on: [db]',
+      '  db:',
+      '    image: postgres:16',
+      '    ports:',
+      '      - "5433:5432"',
+    ].join('\n')
+    const steps = dockerStepsFor(groupPlan(text))
+    expect(steps.map((s) => [s.name, s.start])).toEqual([
+      ['db', 'now'],
+      ['core', 'after-previous'],
+      ['web', 'after-previous'],
+    ])
+    expect(steps[0]!.ready).toEqual({ kind: 'port', port: 5433 })
+  })
+})
+
+describe('dependency order', () => {
+  it('keeps the file order where nothing constrains it, ignores services not started, and survives a cycle', () => {
+    expect(dependencyOrder(['a', 'b', 'c'], {})).toEqual(['a', 'b', 'c'])
+    expect(dependencyOrder(['a', 'b', 'c'], { a: ['c'], b: ['outside'] })).toEqual(['b', 'c', 'a'])
+    expect(dependencyOrder(['a', 'b', 'c'], { a: ['b'], b: ['a'] })).toEqual(['c', 'a', 'b'])
+    expect(dependencyOrder(['a'], { a: ['a'] })).toEqual(['a'])
   })
 })
 
@@ -500,6 +551,98 @@ describe('stopThread — only ever this conversation', () => {
   })
 })
 
+
+describe('prepare — a restart of the same conversation', () => {
+  it("leaves this conversation's own containers as they are: no renewed volumes, so nothing running is recreated", async () => {
+    const mine = groupPlan(WITH_APP)
+    const createKey = composeCreateArgs(mine.target, ['web', 'db'], { renew: false }).join(' ')
+    const h = port({
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: `${THREAD}\n${THREAD}\n` },
+      [ownersKey('shop')]: { stdout: `${THREAD}\n${THREAD}\n` },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [createKey]: {},
+      [containersKey('shop', THREAD)]: { stdout: 'c1\tweb\trunning\nc2\tdb\trunning\n' },
+    })
+    const result = await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })
+    expect(result.ok).toBe(true)
+    // Positive first: the create ran …
+    expect(h.calls.map((c) => c.join(' '))).toContain(createKey)
+    // … and asked Compose to keep what the running containers hold.
+    expect(h.calls.find((c) => c.includes('up'))).not.toContain('--renew-anon-volumes')
+  })
+
+  it('renews when another conversation, a run outside any conversation, or nothing at all left the containers here', async () => {
+    for (const owners of [`${THREAD}\n${LIVE}\n`, `${THREAD}\n\n`, '']) {
+      const mine = groupPlan(WITH_APP)
+      const createKey = composeCreateArgs(mine.target, ['web', 'db']).join(' ')
+      const h = port({
+        ...AVAILABLE,
+        [liveKey('shop')]: { stdout: '' },
+        [ownersKey('shop')]: { stdout: owners },
+        [volumesKey('shop', THREAD)]: { stdout: '' },
+        [createKey]: {},
+      })
+      expect((await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })).ok).toBe(true)
+      expect(h.calls.find((c) => c.includes('up'))).toContain('--renew-anon-volumes')
+    }
+  })
+
+  it('renews on a rebuild even when the containers are all its own', async () => {
+    const mine = groupPlan(WITH_APP)
+    const createKey = composeCreateArgs(mine.target, ['web', 'db']).join(' ')
+    const h = port({
+      ...AVAILABLE,
+      [liveKey('shop')]: { stdout: `${THREAD}\n` },
+      [ownersKey('shop')]: { stdout: `${THREAD}\n` },
+      [volumesKey('shop', THREAD)]: { stdout: '' },
+      [createKey]: {},
+    })
+    expect((await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined, rebuild: true })).ok).toBe(true)
+    expect(h.calls.find((c) => c.includes('up'))).toContain('--renew-anon-volumes')
+  })
+
+  it("waits for the ports of services that are not running yet — a replaced container may still hold them — and not for running ones", async () => {
+    const mine = groupPlan(WITH_APP)
+    const createKey = composeCreateArgs(mine.target, ['web', 'db']).join(' ')
+    const waited: number[] = []
+    const h = port(
+      {
+        ...AVAILABLE,
+        [liveKey('shop')]: { stdout: '' },
+        [ownersKey('shop')]: { stdout: `${LIVE}\n` },
+        [volumesKey('shop', THREAD)]: { stdout: '' },
+        [createKey]: {},
+        // db kept running; web was just recreated and has not started.
+        [containersKey('shop', THREAD)]: { stdout: 'c1\tweb\tcreated\nc2\tdb\trunning\n' },
+      },
+      {
+        waitPortFree: async (portNumber, timeoutMs) => {
+          waited.push(portNumber)
+          expect(timeoutMs).toBe(PORT_RELEASE_WAIT_MS)
+          return true
+        },
+      },
+    )
+    expect((await h.thread.prepare({ threadId: THREAD, groups: [mine], beforeStop: () => undefined })).ok).toBe(true)
+    expect(waited).toEqual([3000])
+  })
+})
+
+describe('containersAllOf', () => {
+  const ask = async (stdout: string, ok = true): Promise<boolean> => {
+    const runner: DockerRunner = { run: async () => ({ ok, code: ok ? 0 : 1, stdout, stderr: '', timedOut: false }) }
+    return containersAllOf(runner, 'shop', THREAD)
+  }
+  it('is true only when there are containers and every one is this conversation\'s', async () => {
+    expect(await ask(`${THREAD}\n${THREAD}\n`)).toBe(true)
+    expect(await ask(`${THREAD}\n${LIVE}\n`)).toBe(false)
+    expect(await ask(`${THREAD}\n\n`)).toBe(false)
+    expect(await ask('\n')).toBe(false)
+    expect(await ask('')).toBe(false)
+    expect(await ask(`${THREAD}\n`, false)).toBe(false)
+  })
+})
 
 describe('prepare — the switch', () => {
   it('stops the live conversation first, then creates this one with renewed anonymous volumes', async () => {
@@ -1045,6 +1188,7 @@ describe('services that need no build start while the images build', () => {
     const table: Record<string, Answer> = {
       ...AVAILABLE,
       [liveKey('shop')]: { stdout: '' },
+      [ownersKey('shop')]: { stdout: '' },
       [volumesKey('shop', THREAD)]: { stdout: '' },
       [configKey]: { stdout: JSON.stringify({ services: { web: { build: { context: '.' }, depends_on: ['api'] }, api: { build: { context: 'api' } }, db: { image: 'postgres' } } }) },
       [buildWeb]: {},
@@ -1079,7 +1223,8 @@ describe('services that need no build start while the images build', () => {
       onEarlyStart: (_root, services) => events.push(`early:${services.join(',')}`),
       onBuildProgress: (_root, service, p) => events.push(`${service}:${p.step}/${p.total}`),
     })
-    for (let i = 0; i < 20 && !events.some((e) => e.startsWith('early')); i++) await Promise.resolve()
+    // Bounded microtask wait: each awaited step before the early create adds a few ticks.
+    for (let i = 0; i < 200 && !events.some((e) => e.startsWith('early')); i++) await Promise.resolve()
     // Positive first: api is still building …
     expect(order).toContain(buildApi)
     expect(order).not.toContain('api built')
@@ -1131,6 +1276,91 @@ describe('a service is ready when its container says so', () => {
     waits.splice(0).forEach((resolve) => resolve())
     expect(await wait.result).toBe('cancelled')
     expect(asked).toBe(1)
+  })
+})
+
+describe('watching a conversation\'s containers once they are ready', () => {
+  it('reads out of memory and a failing health check from a running container only', () => {
+    expect(troubleOf('running', 'true', 'unhealthy')).toBe('out-of-memory')
+    expect(troubleOf('running', 'false', 'unhealthy')).toBe('unhealthy')
+    expect(troubleOf('running', 'false', 'healthy')).toBeNull()
+    expect(troubleOf('running', 'false', '')).toBeNull()
+    expect(troubleOf('exited', 'true', '')).toBeNull()
+  })
+
+  it('names how much memory Docker has, when Docker says', () => {
+    expect(outOfMemorySentence(8_321_232_896)).toBe(
+      "It ran out of memory, and part of it was stopped. Docker has 7.75 GB for all of its containers. Give Docker more memory in Docker Desktop's settings, then start this service again.",
+    )
+    expect(outOfMemorySentence(16 * 1024 ** 3)).toContain('Docker has 16 GB')
+    expect(outOfMemorySentence(null)).not.toContain('Docker has')
+  })
+
+  it('asks twice per look for the whole project, reports only what changed, and stops when told', async () => {
+    // User report 2026-12-03: next dev was stopped for memory while the
+    // container kept running, so the tab still read as ready.
+    const mine = groupPlan(WITH_APP)
+    const ps = `ps -q --filter label=${LABEL_PROJECT}=shop --filter label=${LABEL_THREAD}=${THREAD}`
+    const inspect = `inspect --format ${HEALTH_FORMAT} c1 c2`
+    const looks = [
+      'web\trunning\tfalse\thealthy\ndb\trunning\tfalse\t\n',
+      'web\trunning\ttrue\tunhealthy\ndb\trunning\tfalse\t\n',
+      'web\trunning\ttrue\tunhealthy\ndb\trunning\tfalse\tunhealthy\n',
+      'web\trunning\tfalse\thealthy\ndb\trunning\tfalse\thealthy\n',
+    ]
+    let look = 0
+    const calls: string[] = []
+    const runner: DockerRunner = {
+      run: async (args) => {
+        const key = args.join(' ')
+        calls.push(key)
+        if (key === ps) return { ok: true, code: 0, stdout: 'c1\nc2\n', stderr: '', timedOut: false }
+        if (key === inspect) return { ok: true, code: 0, stdout: looks[look++] ?? looks.at(-1)!, stderr: '', timedOut: false }
+        if (key === 'info --format {{.MemTotal}}') return { ok: true, code: 0, stdout: '8321232896\n', stderr: '', timedOut: false }
+        if (key === composeLogsArgs(mine.target, 'db').join(' ')) return { ok: true, code: 0, stdout: 'db: slow\n', stderr: '', timedOut: false }
+        throw new Error(`unexpected docker call: ${key}`)
+      },
+    }
+    const waits: Array<() => void> = []
+    const h = port({}, { runner, healthWait: () => new Promise<void>((resolve) => waits.push(resolve)) })
+    const reports: ServiceHealthChange[][] = []
+    let active = true
+    const watch = h.thread.watchHealth!(mine, (changes) => reports.push(changes), () => active)
+    const step = async (): Promise<void> => {
+      for (let i = 0; i < 50 && waits.length === 0; i++) await Promise.resolve()
+      waits.splice(0).forEach((resolve) => resolve())
+      for (let i = 0; i < 50; i++) await Promise.resolve()
+    }
+
+    await step() // all well: nothing to say
+    expect(reports).toEqual([])
+    await step()
+    expect(reports).toEqual([[{ service: 'web', trouble: 'out-of-memory', detail: outOfMemorySentence(8_321_232_896) }]])
+    await step()
+    expect(reports[1]).toEqual([
+      { service: 'db', trouble: 'unhealthy', detail: `${DOCKER_SENTENCE.unhealthy}\ndb: slow` },
+    ])
+    await step()
+    expect(reports[2]).toEqual([
+      { service: 'web', trouble: null, detail: null },
+      { service: 'db', trouble: null, detail: null },
+    ])
+    expect(calls.filter((call) => call === 'info --format {{.MemTotal}}')).toHaveLength(1)
+
+    // Ready again: the next look reports a trouble that never cleared.
+    looks.push('web\trunning\ttrue\t\n')
+    await step()
+    expect(reports[3]).toEqual([{ service: 'web', trouble: 'out-of-memory', detail: outOfMemorySentence(8_321_232_896) }])
+    watch.recheck()
+    await step()
+    expect(reports[4]).toEqual([{ service: 'web', trouble: 'out-of-memory', detail: outOfMemorySentence(8_321_232_896) }])
+
+    const before = calls.length
+    expect(before).toBeGreaterThan(0)
+    active = false
+    await step()
+    expect(calls.length).toBe(before)
+    watch.cancel()
   })
 })
 

@@ -16,6 +16,7 @@ import {
   type RunDockerNotice,
   type RunGroupState,
   type RunOnceState,
+  type RunServiceTrouble,
   type RunStepState,
   type RunStepStatus,
   type RunSuggestion,
@@ -155,6 +156,17 @@ function isFailed(step: RunStepState): boolean {
   return FAILED.has(step.status) || (step.status === 'exited' && step.exitCode !== 0)
 }
 
+/** A running Docker service that went wrong after it was ready. */
+function troubled(step: RunStepState): boolean {
+  return step.trouble !== undefined && (step.status === 'ready' || step.status === 'running')
+}
+
+/** The tab's word for each trouble. */
+export const TROUBLE_LABEL: Record<RunServiceTrouble, string> = {
+  'out-of-memory': 'out of memory',
+  unhealthy: 'not responding',
+}
+
 /** True once any step of the group has been started (or tried to). */
 export function groupHasRun(state: RunGroupState | null): boolean {
   return state !== null && state.steps.some((step) => step.status !== 'idle' || step.terminalId !== null)
@@ -185,15 +197,18 @@ export function pillFace(view: RunView | null): RunPillFace {
   const going = all.filter((step) => GOING.has(step.status)).length
   const waiting = all.filter((step) => step.status === 'waiting').length
   const failed = all.filter(isFailed).length
+  const troubledCount = all.filter(troubled).length
   const details: string[] = []
   if (waiting > 0) details.push(`${countWord(waiting)} ${plural(waiting, 'step is', 'steps are')} waiting`)
   if (failed > 0) details.push(`${countWord(failed)} ${plural(failed, 'step has', 'steps have')} stopped with a problem`)
+  if (troubledCount > 0) details.push(`${countWord(troubledCount)} ${plural(troubledCount, 'step is', 'steps are')} running with a problem`)
   const summaryTitle = details.length === 0 ? '' : `${capitalize(details.join(', '))}.`
 
   if (view.state.active) {
     const parts = [`${going} running`]
     if (waiting > 0) parts.push(`${waiting} waiting`)
     if (failed > 0) parts.push(`${failed} failed`)
+    if (troubledCount > 0) parts.push(`${troubledCount} with a problem`)
     return { mode: 'going', summary: parts.join(' · '), summaryTitle, canRun: false, canReload: true, canStop: true }
   }
   if (groupHasRun(view.state)) {
@@ -237,6 +252,9 @@ export function stepTabFace(step: RunStepState): RunStepTabFace {
     pending,
     tooltip: step.detail ?? fallback,
   })
+  if (troubled(step) && step.trouble !== undefined) {
+    return face(TROUBLE_LABEL[step.trouble], 'bad', `“${name}” is running but has a problem.`)
+  }
   switch (step.status) {
     case 'running':
       return face(null, 'ok', `“${name}” is running.`)
@@ -739,6 +757,7 @@ export function stepRow(step: RunStepState, port: number | null): RunMenuStepRow
     default:
       note = 'Not started'
   }
+  if (troubled(step) && step.trouble !== undefined) note = TROUBLE_NOTE[step.trouble]
   if (step.inDocker !== undefined && step.status === 'idle') {
     return { key: step.key, name: step.name, tone: 'off', note: DOCKER_STRINGS.inDocker, title: step.inDocker, terminalId: step.terminalId, dim: true }
   }
@@ -810,6 +829,31 @@ export function dockerNoticeFace(
     default:
       return { key, tone: 'warning', title: null, sentence, lines, action: null }
   }
+}
+
+const TROUBLE_NOTE: Record<RunServiceTrouble, string> = {
+  'out-of-memory': 'Out of memory',
+  unhealthy: 'Not responding',
+}
+
+/** A running Docker service that went wrong after it was ready: what happened, in the Docker section. */
+export function troubleFace(step: RunStepState): DockerNoticeFace | null {
+  if (!troubled(step) || step.trouble === undefined) return null
+  const split = step.detail === null ? null : splitDetail(step.detail)
+  const outOfMemory = step.trouble === 'out-of-memory'
+  return {
+    key: `trouble:${step.key}`,
+    tone: outOfMemory ? 'error' : 'warning',
+    title: outOfMemory ? `${step.name} ran out of memory` : `${step.name} isn't responding`,
+    sentence: split?.sentence ?? DOCKER_TROUBLE_FALLBACK[step.trouble],
+    lines: split?.lines ?? null,
+    action: null,
+  }
+}
+
+const DOCKER_TROUBLE_FALLBACK: Record<RunServiceTrouble, string> = {
+  'out-of-memory': "It ran out of memory, and part of it was stopped. Give Docker more memory in Docker Desktop's settings, then start this service again.",
+  unhealthy: "It's running, but its health check keeps failing, so it may not answer.",
 }
 
 /** A Docker service that stopped right after starting: its last lines and Reset data. */
@@ -912,6 +956,10 @@ export function dockerMenuGroup(view: RunView | null, elsewhere: RunDockerElsewh
     notices.push(dockerNoticeFace(notice, view.state.offerOpenDocker === true, index, notice.kind === 'migration-failed' ? failedDataTab(view.state.once ?? [], notice.projectRoot) : null))
   }
   for (const step of stateSteps) if (step.offerReset === true && step.status === 'exited') notices.push(stoppedRightAwayFace(step))
+  for (const step of stateSteps) {
+    const face = troubleFace(step)
+    if (face !== null) notices.push(face)
+  }
   const started = stateSteps.some((step) => step.status !== 'idle' || step.terminalId !== null)
   const going = stateSteps.some((step) => LIVE.has(step.status))
   const running = stateSteps.some((step) => DOCKER_GOING.has(step.status))

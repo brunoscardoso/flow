@@ -251,6 +251,24 @@ export async function listThreadContainers(
   return { ok: true, items }
 }
 
+/**
+ * True when the project has containers and every one of them carries this
+ * thread's label — running or not. Anything else (another thread's, a run
+ * outside any thread, none at all, or no answer) is false: the caller then
+ * takes the safe path and renews what the containers carry.
+ */
+export async function containersAllOf(runner: DockerRunner, projectSlug: string, threadId: string): Promise<boolean> {
+  const result = await runner.run(
+    ['ps', '--all', ...filter(LABEL_PROJECT, sanitizeProjectSlug(projectSlug)), '--format', `{{.Label "${LABEL_THREAD}"}}`],
+    { timeoutMs: DOCKER_LIST_TIMEOUT_MS },
+  )
+  if (!result.ok) return false
+  // One line per container; a container with no thread label prints an empty line, which counts.
+  const body = result.stdout.replace(/\r?\n$/, '')
+  if (body === '') return false
+  return body.split(/\r?\n/).every((line) => line.trim() === threadId)
+}
+
 export type LiveThreadResult = { ok: true; threadId: string | null } | { ok: false; detail: string }
 
 /**

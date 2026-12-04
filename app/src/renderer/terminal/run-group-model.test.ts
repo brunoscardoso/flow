@@ -874,3 +874,41 @@ describe('the Run menu ticks — what Run all starts', () => {
     expect(runAllSummary({ on: 0, total: 6 }, 2)).toBe('2 commands')
   })
 })
+
+describe('a ready Docker service that went wrong while running (user report 2026-12-03)', () => {
+  const OOM = "It ran out of memory, and part of it was stopped. Docker has 7.75 GB for all of its containers. Give Docker more memory in Docker Desktop's settings, then start this service again."
+
+  it('turns its tab red and names the trouble, keeping the sentence for the hover', () => {
+    const web = dockerStep('web', 'ready', { trouble: 'out-of-memory', detail: OOM })
+    expect(stepTabFace(web)).toEqual({ label: 'web · out of memory', tone: 'bad', pending: false, tooltip: OOM })
+    expect(stepTabFace(dockerStep('web', 'ready', { trouble: 'unhealthy', detail: 'x' })).label).toBe('web · not responding')
+    // Positive first: without a trouble the same step reads as ready.
+    expect(stepTabFace(dockerStep('web', 'ready'))).toMatchObject({ label: 'web', tone: 'ok' })
+    // A trouble on a step that is no longer running is not shown.
+    expect(stepTabFace(dockerStep('web', 'stopped', { trouble: 'out-of-memory' }))).toMatchObject({ label: 'web · stopped' })
+  })
+
+  it('adds a notice to the Docker section with the log lines apart, and a row note', () => {
+    const unhealthy = `It's running, but its health check keeps failing, so it may not answer. Its last lines:\nGET / 500`
+    const group = dockerMenuGroup(
+      dockerView([dockerStep('web', 'ready', { trouble: 'out-of-memory', detail: OOM }), dockerStep('db', 'ready', { trouble: 'unhealthy', detail: unhealthy })]),
+    )!
+    expect(group.notices.filter((n) => n.key.startsWith('trouble:'))).toEqual([
+      { key: `trouble:${ROOT}::docker:web`, tone: 'error', title: 'web ran out of memory', sentence: OOM, lines: null, action: null },
+      {
+        key: `trouble:${ROOT}::docker:db`,
+        tone: 'warning',
+        title: "db isn't responding",
+        sentence: "It's running, but its health check keeps failing, so it may not answer. Its last lines:",
+        lines: 'GET / 500',
+        action: null,
+      },
+    ])
+  })
+
+  it('the pill counts it as running with a problem, not as stopped', () => {
+    const face = pillFace(view([step('web', 'ready', { trouble: 'out-of-memory' }), step('api', 'running')], true))
+    expect(face.summary).toBe('2 running · 1 with a problem')
+    expect(face.summaryTitle).toBe('One step is running with a problem.')
+  })
+})

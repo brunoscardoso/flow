@@ -231,7 +231,15 @@ export interface RunStepState {
   offerReset?: boolean
   /** A Docker-group service whose image is being built before the conversation's services start. */
   building?: boolean
+  /**
+   * A Docker-group service that was ready and then went wrong while still
+   * running: it ran out of memory, or its health check fails. `detail` says
+   * what happened and what to do.
+   */
+  trouble?: RunServiceTrouble
 }
+
+export type RunServiceTrouble = 'out-of-memory' | 'unhealthy'
 
 /** Where a one-time action's run is: going, finished (any exit code), or its process was ended. */
 export type RunOnceStatus = 'running' | 'exited' | 'stopped'

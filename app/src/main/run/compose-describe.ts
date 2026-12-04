@@ -77,6 +77,8 @@ export interface ReadableComposeService {
   profiles: string[]
   /** Its own `init:` setting; null when the file leaves it unset. */
   init: boolean | null
+  /** The services it waits for (`depends_on`, list or map form), as written. */
+  dependsOn: string[]
 }
 
 export interface UnreadableComposeService {
@@ -736,7 +738,15 @@ function describeService(name: string, body: YNode): ComposeService {
     unresolvedPorts,
     profiles: profilesOf(entry(body, 'profiles')),
     init: booleanOf(scalar(entry(body, 'init'))),
+    dependsOn: dependsOnOf(entry(body, 'depends_on')),
   }
+}
+
+/** `depends_on` as a list of names or a map keyed by name; anything else reads as none. */
+function dependsOnOf(node: YNode | undefined): string[] {
+  if (node === undefined) return []
+  const names = node.kind === 'seq' ? node.items.map((item) => scalar(item)) : node.kind === 'map' ? node.entries.map(([key]) => key) : []
+  return names.filter((name): name is string => name !== null && name !== '')
 }
 
 /** A YAML boolean as Compose reads it; null when unset or not a boolean. */

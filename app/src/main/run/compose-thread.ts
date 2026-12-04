@@ -178,6 +178,8 @@ export interface ThreadComposePlan {
   appService: string | null
   /** Every service the description could read — the ones the guard may name as the place a migration runs. */
   readableServices: string[]
+  /** Each readable service's `depends_on`, by service name — the order its terminal tabs start in. */
+  dependsOn: Record<string, string[]>
   /**
    * The host ports this thread's run publishes, with a definite number only:
    * a port Compose picks itself (`published: null`) or one written with a
@@ -356,6 +358,7 @@ export function threadComposeOverride(input: ThreadComposeInput): ThreadComposeP
     dataServices,
     appService: project.appService,
     readableServices: readable.map((service) => service.name),
+    dependsOn: Object.fromEntries(readable.map((service) => [service.name, [...service.dependsOn]])),
     publishedPorts,
     codeMounts,
     threadBinds,

@@ -20,7 +20,7 @@ import { describeCompose } from './compose-describe'
 import { LABEL_PROJECT, LABEL_THREAD, threadComposeOverride } from './compose-thread'
 import type { DockerRunner, DockerRunResult } from './docker-runner'
 import { GUARD_REFUSAL } from './migration-guard'
-import { attachDockerPlans, buildFailedSentence, buildProgressSentence, composeCreateArgs, DOCKER_SENTENCE, coverLocalSteps, createThreadDocker, dockerPlansOf, dockerStepsFor, type DockerDataItem, type DockerGroupPlan, type DockerPrepareResult, type RunDockerPort } from './thread-docker'
+import { attachDockerPlans, buildFailedSentence, buildProgressSentence, composeCreateArgs, DOCKER_SENTENCE, coverLocalSteps, createThreadDocker, dockerPlansOf, dockerStepsFor, type DockerDataItem, type DockerGroupPlan, type DockerPrepareResult, type HealthWatch, type RunDockerPort, type ServiceHealthChange } from './thread-docker'
 import { mkdtempSync, promises as fsp, rmSync, statSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -977,7 +977,47 @@ describe('RunSupervisor — the Docker group', () => {
     async openDocker(): Promise<{ ok: boolean; detail: string }> {
       return { ok: true, detail: '' }
     }
+    /** Each container watch started: what it reports through, and whether it is still wanted. */
+    watches: Array<{ report: (changes: ServiceHealthChange[]) => void; active: () => boolean; rechecks: number }> = []
+    watchHealth(_plan: DockerGroupPlan, report: (changes: ServiceHealthChange[]) => void, active: () => boolean): HealthWatch {
+      const watch = { report, active, rechecks: 0 }
+      this.watches.push(watch)
+      return { recheck: () => (watch.rechecks += 1), cancel: () => undefined }
+    }
   }
+
+  it('a ready service that runs out of memory says so on its tab, while it keeps running, until it starts again', async () => {
+    // User report 2026-12-03: next dev was stopped for memory and the tab still read as ready.
+    const h = dockerHarness()
+    h.docker.controlled = new Set()
+    await h.supervisor.startDocker(T1)
+    await flush()
+    const db = `${ROOT}::docker:db`
+    expect(stepOf(h.supervisor.state(T1), db)).toMatchObject({ status: 'ready' })
+    // One watch for the project, however many of its services became ready.
+    expect(h.docker.watches).toHaveLength(1)
+    const watch = h.docker.watches[0]!
+    expect(watch.active()).toBe(true)
+
+    watch.report([{ service: 'db', trouble: 'out-of-memory', detail: 'It ran out of memory.' }])
+    await flush()
+    expect(stepOf(h.supervisor.state(T1), db)).toMatchObject({ status: 'ready', trouble: 'out-of-memory', detail: 'It ran out of memory.' })
+
+    watch.report([{ service: 'db', trouble: null, detail: null }])
+    await flush()
+    expect(stepOf(h.supervisor.state(T1), db).trouble).toBeUndefined()
+
+    watch.report([{ service: 'db', trouble: 'unhealthy', detail: 'Not answering.' }])
+    await flush()
+    expect(stepOf(h.supervisor.state(T1), db)).toMatchObject({ trouble: 'unhealthy' })
+    // Its process ends: the trouble goes with the status, and the watch is no longer wanted.
+    for (const terminalId of h.terminals.created.map((c) => c.terminalId)) h.terminals.exit(terminalId, 1)
+    await flush()
+    const after = stepOf(h.supervisor.state(T1), db)
+    expect(after.status).toBe('exited')
+    expect(after.trouble).toBeUndefined()
+    expect(watch.active()).toBe(false)
+  })
 
   function dockerHarness(clock = { now: 0 }, setup: RunSetup = LOCAL) {
     const terminals = new FakeTerminals()

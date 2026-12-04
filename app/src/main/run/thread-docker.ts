@@ -47,7 +47,7 @@
  */
 import { basename, isAbsolute, join, normalize } from 'path'
 
-import type { ResolvedRunStep, RunDockerCodeChoice, RunDockerCover, RunDockerGroup, RunDockerSkipKind, RunReady } from '../../shared/run-setup'
+import type { ResolvedRunStep, RunDockerCodeChoice, RunDockerCover, RunDockerGroup, RunDockerSkipKind, RunReady, RunServiceTrouble } from '../../shared/run-setup'
 import { DEFAULT_READY_TIMEOUT_MS, dockerStepKey } from '../../shared/run-setup'
 import { buildLoginEnv, withoutSecrets } from './build-logins'
 import { buildProgressReader, type BuildProgress } from './build-progress'
@@ -65,7 +65,7 @@ import {
   type ThreadComposePlan,
   type ThreadPublishedPort,
 } from './compose-thread'
-import { listThreadContainers, listThreadVolumes, liveThread, type OverrideFiles } from './compose-thread-store'
+import { containersAllOf, listThreadContainers, listThreadVolumes, liveThread, type OverrideFiles } from './compose-thread-store'
 import { StepTimer } from '../ipc/step-timer'
 import { dockerAvailability, openDockerDesktop, type DockerRunner, type OpenDockerResult } from './docker-runner'
 import { databaseAddressesFrom, guardMigration } from './migration-guard'
@@ -105,7 +105,66 @@ export const DOCKER_SENTENCE = {
     "This conversation's services weren't the ones running, so Flow didn't update the database. Press Start Docker to try again.",
   noMigrations: "Flow didn't find a command that updates this project's database, so none ran.",
   migrationFailed: "Updating this conversation's database didn't finish, so the rest of its data steps didn't run.",
+  unhealthy: "It's running, but its health check keeps failing, so it may not answer. Its last lines:",
+  unhealthyNoLines: "It's running, but its health check keeps failing, so it may not answer. Its log may say why.",
 } as const
+
+/**
+ * A service that ran out of memory. Docker Desktop gives all containers one
+ * share of the computer's memory; a container's own limit above that share
+ * never stops it first (user report 2026-12-03: next dev stopped while
+ * compiling a page, with 7.75 GB for every container and a 12 GB limit).
+ */
+export function outOfMemorySentence(dockerMemoryBytes: number | null): string {
+  const head = 'It ran out of memory, and part of it was stopped.'
+  const share =
+    dockerMemoryBytes !== null && dockerMemoryBytes > 0 ? ` Docker has ${gigabytes(dockerMemoryBytes)} for all of its containers.` : ''
+  return `${head}${share} Give Docker more memory in Docker Desktop's settings, then start this service again.`
+}
+
+function gigabytes(bytes: number): string {
+  const value = bytes / 1024 ** 3
+  return `${value >= 10 ? Math.round(value) : Math.round(value * 100) / 100} GB`
+}
+
+/** A pause that never keeps the app (or a test run) alive by itself. */
+function unrefWait(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
+/** How often Flow looks at a conversation's containers once they are ready. */
+export const DOCKER_HEALTH_INTERVAL_MS = 15_000
+
+/** One `docker inspect` line per container: its service, state, out-of-memory flag and health. */
+export const HEALTH_FORMAT =
+  '{{index .Config.Labels "com.docker.compose.service"}}\t{{.State.Status}}\t{{.State.OOMKilled}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}'
+
+/**
+ * What is wrong with a running container, from `docker inspect`. A container
+ * that is not running is left alone: its tab's process ends and says so.
+ */
+export function troubleOf(state: string, oomKilled: string, health: string): RunServiceTrouble | null {
+  if (state.trim().toLowerCase() !== 'running') return null
+  if (oomKilled.trim().toLowerCase() === 'true') return 'out-of-memory'
+  if (health.trim().toLowerCase() === 'unhealthy') return 'unhealthy'
+  return null
+}
+
+export interface ServiceHealthChange {
+  service: string
+  trouble: RunServiceTrouble | null
+  /** The sentence for the tab; null when the trouble cleared. */
+  detail: string | null
+}
+
+export interface HealthWatch {
+  /** Forget what was reported, so the next look reports every service again (a service became ready again). */
+  recheck(): void
+  cancel(): void
+}
 
 /** A service a person chose not to run in Docker: its project runs on this computer instead. */
 export function skippedForLocalSentence(sourceName: string): string {
@@ -169,11 +228,31 @@ export function composeBaseArgs(target: ComposeTarget): string[] {
   ]
 }
 
-/** (Re)create the thread's containers, renewing anonymous volumes, without starting them. */
-export function composeCreateArgs(target: ComposeTarget, services: readonly string[], options: { noDeps?: boolean } = {}): string[] {
+/**
+ * (Re)create the thread's containers without starting them. `renew` renews
+ * their anonymous volumes, which makes Compose recreate EVERY listed container
+ * — running ones included. So it is asked for only when what those volumes
+ * hold may be wrong: another conversation's containers were here, a run
+ * outside any conversation was, an image was built, or a person asked for a
+ * rebuild. A plain restart leaves this conversation's containers as they are
+ * (user report 2026-12-03: every restart recreated every container, and the
+ * new ones failed to bind the ports the old ones were still letting go of).
+ */
+export function composeCreateArgs(
+  target: ComposeTarget,
+  services: readonly string[],
+  options: { noDeps?: boolean; renew?: boolean } = {},
+): string[] {
   // `--no-deps` once the services they need already run: a create that also
   // walked into them would recreate them under the person's feet.
-  return [...composeBaseArgs(target), 'up', '--no-start', '--renew-anon-volumes', ...(options.noDeps === true ? ['--no-deps'] : []), ...services]
+  return [
+    ...composeBaseArgs(target),
+    'up',
+    '--no-start',
+    ...(options.renew === false ? [] : ['--renew-anon-volumes']),
+    ...(options.noDeps === true ? ['--no-deps'] : []),
+    ...services,
+  ]
 }
 
 /** One service, attached — what its terminal tab runs. */
@@ -384,9 +463,47 @@ export function dockerKeyOf(ref: { projectRoot: string; service: string }): stri
 }
 
 /** The group's steps: one per service, each running it attached in its own tab. */
+/**
+ * The services in the order their tabs start: each after the services it
+ * depends on (among those that start), otherwise as the file lists them. A
+ * dependency cycle keeps the file's order for what is left.
+ */
+export function dependencyOrder(services: readonly string[], dependsOn: Readonly<Record<string, readonly string[]>>): string[] {
+  const wanted = new Set(services)
+  const placed = new Set<string>()
+  const order: string[] = []
+  let progress = true
+  while (order.length < services.length && progress) {
+    progress = false
+    for (const service of services) {
+      if (placed.has(service)) continue
+      const needs = (dependsOn[service] ?? []).filter((name) => wanted.has(name) && name !== service)
+      if (needs.every((name) => placed.has(name))) {
+        placed.add(service)
+        order.push(service)
+        progress = true
+      }
+    }
+  }
+  for (const service of services) if (!placed.has(service)) order.push(service)
+  return order
+}
+
+/**
+ * One terminal tab per service. Each tab's `up` also starts the services it
+ * depends on, so when tabs start together, two `up`s start the same container
+ * at once and the second fails with "ports are not available … address
+ * already in use" (user report 2026-12-03, on a clean start). Once any service
+ * depends on another, the tabs start one after another in dependency order,
+ * each waiting for the one above to be ready, so a dependency is already
+ * running when its dependents' `up` gets to it.
+ */
 export function dockerStepsFor(groupPlan: DockerGroupPlan): ResolvedRunStep[] {
   const { group, plan, target } = groupPlan
-  return group.services.map((service) => {
+  const dependsOn = plan.dependsOn ?? {}
+  const chained = group.services.some((service) => (dependsOn[service] ?? []).some((name) => name !== service && group.services.includes(name)))
+  const services = chained ? dependencyOrder(group.services, dependsOn) : group.services
+  return services.map((service, index) => {
     const step: ResolvedRunStep = {
       key: dockerKeyOf({ projectRoot: group.projectRoot, service }),
       projectRoot: group.projectRoot,
@@ -395,7 +512,7 @@ export function dockerStepsFor(groupPlan: DockerGroupPlan): ResolvedRunStep[] {
       id: `docker:${service}`,
       name: service,
       command: commandLine(['docker', ...composeServiceUpArgs(target, service)]),
-      start: 'now',
+      start: chained && index > 0 ? 'after-previous' : 'now',
       readyTimeoutMs: DEFAULT_READY_TIMEOUT_MS,
       from: { command: 'shared', ready: 'shared' },
       docker: { projectRoot: group.projectRoot, service },
@@ -633,6 +750,13 @@ export interface RunDockerPort {
    * no proof — Docker's own forwarder answers it before the app listens.
    */
   waitReady(groupPlan: DockerGroupPlan, service: string): ReadyWait
+  /**
+   * Keep looking at a conversation's running containers, every
+   * DOCKER_HEALTH_INTERVAL_MS while `active()` holds, and report each
+   * service whose trouble changed. Two Docker calls per look, for the whole
+   * project, never one per service.
+   */
+  watchHealth?(groupPlan: DockerGroupPlan, report: (changes: ServiceHealthChange[]) => void, active: () => boolean): HealthWatch
   /** Stop every service of a conversation, in every project. Never throws; false when Docker did not manage it. */
   stopThread(threadId: string): Promise<boolean>
   openDocker(): Promise<OpenDockerResult>
@@ -657,6 +781,11 @@ export interface ThreadDockerDeps {
   /** Waits between checks that the thread's containers run — a timer by default. */
   wait?: (ms: number) => Promise<void>
   /**
+   * Waits between looks at running containers — an unref'd timer by default.
+   * Separate from `wait`: an instant `wait` must never make the watch spin.
+   */
+  healthWait?: (ms: number) => Promise<void>
+  /**
    * The person's `~/.netrc`, or null when there is none. Absent: a build's
    * empty login pair stays empty (tests never read the real file).
    */
@@ -666,7 +795,19 @@ export interface ThreadDockerDeps {
    * for the same code is reused (image-cache.ts). Absent: every start builds.
    */
   git?: DockerRunner
+  /**
+   * Waits, at most `timeoutMs`, until nothing answers on a port of this
+   * computer; true when it is free. Absent: no wait (tests that do not ask).
+   */
+  waitPortFree?: (port: number, timeoutMs: number) => Promise<boolean>
 }
+
+/**
+ * How long a start waits for a port a recreated container let go of. Docker
+ * Desktop frees a removed container's port a moment after the container is
+ * gone; starting the new one sooner fails with "address already in use".
+ */
+export const PORT_RELEASE_WAIT_MS = 15_000
 
 /** How long the data step waits for this thread's containers to run, and how often it looks. */
 export const DATA_RUNNING_CHECKS = 15
@@ -956,6 +1097,28 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
     return stopped.ok
   }
 
+  /**
+   * Before the services start: a published port whose service is not running
+   * yet may still be held by the container a create just replaced (or one the
+   * other conversation's stop just ended). Wait, briefly, for it to be let go.
+   * A port still taken afterwards is left to Compose, whose start says so.
+   */
+  async function waitForReleasedPorts(projectRoot: string, plan: DockerGroupPlan['plan']): Promise<void> {
+    const waitPortFree = deps.waitPortFree
+    if (waitPortFree === undefined) return
+    const ports = plan.publishedPorts.filter((port) => port.protocol.toLowerCase() === 'tcp')
+    if (ports.length === 0) return
+    let running = new Set<string>()
+    try {
+      const containers = await listThreadContainers(runner, slugOf(projectRoot), plan.threadId)
+      if (containers.ok) running = new Set(containers.items.filter((item) => item.state === 'running' && item.service !== null).map((item) => item.service as string))
+    } catch {
+      // unknown: wait for every port, which costs nothing when they are free
+    }
+    const waiting = [...new Set(ports.filter((port) => !running.has(port.service)).map((port) => port.published))]
+    await Promise.all(waiting.map((port) => waitPortFree(port, PORT_RELEASE_WAIT_MS).catch(() => false)))
+  }
+
   async function stopThread(threadId: string): Promise<boolean> {
     try {
       const groups = await deps.resolveThread(threadId)
@@ -1032,6 +1195,15 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
 
       for (const entry of groups) {
         const { group, plan, target } = entry
+        // Renew anonymous volumes (and so recreate) only when this
+        // conversation's own containers are not all that is here.
+        let ownContainers = false
+        try {
+          ownContainers = await timer.step('whose containers are here', () => containersAllOf(runner, slugOf(group.projectRoot), threadId))
+        } catch {
+          ownContainers = false
+        }
+        const renewAlways = rebuild === true || !ownContainers
         let newVolumes = false
         try {
           const existing = await timer.step('list volumes', () => listThreadVolumes(runner, slugOf(group.projectRoot), threadId, { sizes: false }))
@@ -1103,7 +1275,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
           if (early.length === 0) return
           try {
             const created = await timer.step('create what needs no build', () =>
-              runner.run(composeCreateArgs(target, early), { cwd: target.checkout, timeoutMs: DOCKER_CREATE_TIMEOUT_MS, ...callEnv }),
+              runner.run(composeCreateArgs(target, early, { renew: renewAlways }), { cwd: target.checkout, timeoutMs: DOCKER_CREATE_TIMEOUT_MS, ...callEnv }),
             )
             if (!created.ok) return
             earlyCreated = early
@@ -1158,7 +1330,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
         // out the same way. One more try per image left out, never more.
         while (failure === null && remaining.length > 0) {
           const created = await timer.step('create the services', () =>
-            runner.run(composeCreateArgs(target, remaining, { noDeps: startedSome }), {
+            runner.run(composeCreateArgs(target, remaining, { noDeps: startedSome, renew: renewAlways || (toBuild !== null && toBuild.length > 0) }), {
               cwd: target.checkout,
               timeoutMs: DOCKER_CREATE_TIMEOUT_MS,
               ...callEnv,
@@ -1185,6 +1357,7 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
           projects.set(group.projectRoot, { ok: false, detail: failure })
           continue
         }
+        await timer.step('wait for ports to be let go', () => waitForReleasedPorts(group.projectRoot, plan))
         projects.set(
           group.projectRoot,
           Object.keys(leftOut).length > 0 ? { ok: true, newVolumes, leftOut } : { ok: true, newVolumes },
@@ -1300,6 +1473,31 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
       return { items, notice }
   }
 
+  async function lastLinesNow(groupPlan: DockerGroupPlan, service: string): Promise<string | null> {
+    try {
+      const result = await runner.run(composeLogsArgs(groupPlan.target, service), {
+        cwd: groupPlan.target.checkout,
+        timeoutMs: DOCKER_LOGS_TIMEOUT_MS,
+      })
+      if (!result.ok) return null
+      const lines = lastLinesOf(`${result.stdout}\n${result.stderr}`, EARLY_EXIT_LINES)
+      return lines === '' ? null : lines
+    } catch {
+      return null
+    }
+  }
+
+  /** How much memory Docker has for all containers, in bytes; null when it did not say. */
+  async function dockerMemory(): Promise<number | null> {
+    try {
+      const result = await runner.run(['info', '--format', '{{.MemTotal}}'], { timeoutMs: DOCKER_STOP_TIMEOUT_MS })
+      const bytes = Number.parseInt(result.stdout.trim(), 10)
+      return result.ok && Number.isFinite(bytes) && bytes > 0 ? bytes : null
+    } catch {
+      return null
+    }
+  }
+
   // One switch at a time: two threads preparing at once would recreate the
   // same shared container names in turn, and the first would then start the
   // second one's containers.
@@ -1361,17 +1559,59 @@ export function createThreadDocker(deps: ThreadDockerDeps): RunDockerPort {
       }
     },
 
-    async lastLines(groupPlan, service) {
-      try {
-        const result = await runner.run(composeLogsArgs(groupPlan.target, service), {
-          cwd: groupPlan.target.checkout,
-          timeoutMs: DOCKER_LOGS_TIMEOUT_MS,
-        })
-        if (!result.ok) return null
-        const lines = lastLinesOf(`${result.stdout}\n${result.stderr}`, EARLY_EXIT_LINES)
-        return lines === '' ? null : lines
-      } catch {
-        return null
+    lastLines: lastLinesNow,
+
+    watchHealth(groupPlan, report, active) {
+      const wait = deps.healthWait ?? unrefWait
+      const slug = sanitizeProjectSlug(slugOf(groupPlan.group.projectRoot))
+      const reported = new Map<string, RunServiceTrouble | null>()
+      let memory: number | null | undefined
+      let cancelled = false
+      const going = (): boolean => !cancelled && active()
+      void (async () => {
+        while (going()) {
+          await wait(DOCKER_HEALTH_INTERVAL_MS)
+          if (!going()) return
+          try {
+            const ids = await runner.run(
+              ['ps', '-q', '--filter', `label=${LABEL_PROJECT}=${slug}`, '--filter', `label=${LABEL_THREAD}=${groupPlan.plan.threadId}`],
+              { timeoutMs: DOCKER_STOP_TIMEOUT_MS },
+            )
+            if (!ids.ok) continue
+            const running = ids.stdout.split(/\s+/).filter((id) => id !== '')
+            if (running.length === 0) continue
+            const facts = await runner.run(['inspect', '--format', HEALTH_FORMAT, ...running], { timeoutMs: DOCKER_STOP_TIMEOUT_MS })
+            if (!facts.ok) continue
+            const changes: ServiceHealthChange[] = []
+            for (const line of facts.stdout.split(/\r?\n/)) {
+              const [service = '', state = '', oom = '', health = ''] = line.split('\t')
+              if (service.trim() === '') continue
+              const trouble = troubleOf(state, oom, health)
+              if (reported.has(service) && reported.get(service) === trouble) continue
+              const first = !reported.has(service)
+              reported.set(service, trouble)
+              if (first && trouble === null) continue
+              let detail: string | null = null
+              if (trouble === 'out-of-memory') {
+                if (memory === undefined) memory = await dockerMemory()
+                detail = outOfMemorySentence(memory)
+              } else if (trouble === 'unhealthy') {
+                const lines = await lastLinesNow(groupPlan, service)
+                detail = lines === null ? DOCKER_SENTENCE.unhealthyNoLines : `${DOCKER_SENTENCE.unhealthy}\n${lines}`
+              }
+              changes.push({ service, trouble, detail })
+            }
+            if (changes.length > 0 && going()) report(changes)
+          } catch {
+            // unanswered: look again next time
+          }
+        }
+      })()
+      return {
+        recheck: () => reported.clear(),
+        cancel: () => {
+          cancelled = true
+        },
       }
     },
 

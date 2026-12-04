@@ -57,13 +57,14 @@ import {
   type RunResolution,
   type RunScope,
   type RunScopeSummary,
+  type RunServiceTrouble,
   type RunStepKind,
   type RunStepState,
   type RunStepStatus,
 } from '../../shared/run-setup'
 import type { ReadyWait } from './ready-check'
 import type { RunScriptFiles } from './run-script-files'
-import { buildFailedSentence, buildProgressSentence, DOCKER_SENTENCE, EARLY_EXIT_MS, dockerKeyOf, dockerPlansOf, inDockerSentence, type DockerGroupPlan, type RunDockerPort } from './thread-docker'
+import { buildFailedSentence, buildProgressSentence, DOCKER_SENTENCE, EARLY_EXIT_MS, dockerKeyOf, dockerPlansOf, inDockerSentence, type DockerGroupPlan, type HealthWatch, type RunDockerPort, type ServiceHealthChange } from './thread-docker'
 
 export interface RunTerminalPort {
   createUserTerminal(request: {
@@ -166,6 +167,8 @@ interface StepRun {
   offerReset: boolean
   /** A Docker step whose image is being built by the switch. */
   building: boolean
+  /** A ready Docker step that went wrong while running; cleared by any status change. */
+  trouble: RunServiceTrouble | null
 }
 
 /** One run of a one-time action; it exists while its tab does. */
@@ -201,6 +204,8 @@ interface ScopeRun {
   offerOpenDocker: boolean
   lastReported: string | null
   reportQueued: boolean
+  /** One container watch per project root, once a Docker step of it is ready. */
+  healthWatches: Map<string, HealthWatch>
 }
 
 function newStepRun(step: ResolvedRunStep): StepRun {
@@ -219,6 +224,7 @@ function newStepRun(step: ResolvedRunStep): StepRun {
     launchedAt: null,
     offerReset: false,
     building: false,
+    trouble: null,
   }
 }
 
@@ -939,6 +945,7 @@ export class RunSupervisor {
       dockerPlans: new Map(),
       dockerEpoch: 0,
       dockerNotices: [],
+      healthWatches: new Map(),
       offerOpenDocker: false,
       lastReported: previous?.lastReported ?? null,
       reportQueued: false,
@@ -962,6 +969,7 @@ export class RunSupervisor {
       dockerPlans: new Map(),
       dockerEpoch: 0,
       dockerNotices: [],
+      healthWatches: new Map(),
       offerOpenDocker: false,
       lastReported: null,
       reportQueued: false,
@@ -1106,6 +1114,7 @@ export class RunSupervisor {
         if (outcome === 'ready') {
           this.#set(run, step, { status: 'ready', detail: null })
           step.gate.resolve(true)
+          this.#watchHealth(run, dockerRef.projectRoot, dockerPlan)
         } else if (outcome === 'timed-out') {
           this.#set(run, step, { status: 'timed-out', detail: DOCKER_SENTENCE.notReadyInTime })
           step.gate.resolve(false)
@@ -1292,7 +1301,46 @@ export class RunSupervisor {
     return run.steps.some((step) => this.#isGoing(step))
   }
 
+  /**
+   * Keep an eye on a project's containers once one of its Docker steps is
+   * ready: a service can run out of memory or stop answering long after it
+   * started, while its container — and so its tab — keeps running. One watch
+   * per project root; it ends by itself once none of its steps is running.
+   */
+  #watchHealth(run: ScopeRun, projectRoot: string, plan: DockerGroupPlan): void {
+    const existing = run.healthWatches.get(projectRoot)
+    if (existing !== undefined) {
+      existing.recheck()
+      return
+    }
+    const start = this.#deps.docker.watchHealth
+    if (start === undefined) return
+    const ours = (step: StepRun): boolean => step.step.docker?.projectRoot === projectRoot
+    const active = (): boolean =>
+      !this.#disposed && this.#runs.get(run.key) === run && run.steps.some((step) => ours(step) && step.alive)
+    const watch = start.call(
+      this.#deps.docker,
+      plan,
+      (changes: ServiceHealthChange[]) => {
+        for (const change of changes) {
+          const step = run.steps.find((entry) => ours(entry) && entry.step.docker?.service === change.service)
+          if (step === undefined || !step.alive || (step.status !== 'ready' && step.status !== 'running')) continue
+          step.trouble = change.trouble
+          step.detail = change.detail
+        }
+        this.#report(run)
+      },
+      () => {
+        const going = active()
+        if (!going && run.healthWatches.get(projectRoot) === watch) run.healthWatches.delete(projectRoot)
+        return going
+      },
+    )
+    run.healthWatches.set(projectRoot, watch)
+  }
+
   #set(run: ScopeRun, step: StepRun, patch: Partial<Pick<StepRun, 'status' | 'exitCode' | 'detail'>>): void {
+    if (patch.status !== undefined && patch.status !== step.status) step.trouble = null
     if (patch.status !== undefined) step.status = patch.status
     if (patch.exitCode !== undefined) step.exitCode = patch.exitCode
     if (patch.detail !== undefined) step.detail = patch.detail
@@ -1340,6 +1388,7 @@ export class RunSupervisor {
       ...(step.step.docker !== undefined ? { docker: { ...step.step.docker } } : {}),
       ...(step.offerReset ? { offerReset: true } : {}),
       ...(step.building ? { building: true } : {}),
+      ...(step.trouble !== null ? { trouble: step.trouble } : {}),
       ...this.#inDockerOf(run, step),
     }))
     const state: RunGroupState = { scopeKey: run.key, active: this.#isActive(run), steps }
