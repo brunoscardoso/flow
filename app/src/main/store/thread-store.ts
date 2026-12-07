@@ -65,6 +65,12 @@ export interface ThreadRecord {
    */
   autopilot: boolean
   /**
+   * The Claude session starts with Claude in Chrome (`--chrome`), so the
+   * browser extension's tools are in this conversation. Off by default; other
+   * runtimes ignore it.
+   */
+  chrome: boolean
+  /**
    * The loop this thread IS a run of, or null for an ordinary conversation.
    *
    * Set once, at creation, and never rewritten: a run does not stop having been
@@ -307,6 +313,8 @@ export interface UpdateThreadInput {
   bypassPermissions?: boolean
   /** Let autopilot chain this conversation's workflow. */
   autopilot?: boolean
+  /** Start this conversation's Claude session with Claude in Chrome. */
+  chrome?: boolean
 }
 
 export interface ThreadChangeEvent {
@@ -412,6 +420,7 @@ interface ThreadRow {
   pinned_at: string | null
   bypass_permissions: number
   autopilot?: number
+  chrome?: number
   origin_loop: string | null
   origin_aim: string | null
   origin_key: string | null
@@ -517,6 +526,7 @@ export class ThreadStore extends EventEmitter {
       pinnedAt: null,
       bypassPermissions,
       autopilot: input.autopilot === true,
+      chrome: false,
       originLoop: input.originLoop ?? null,
       originAim: input.originAim ?? null,
       originKey: input.originKey ?? null,
@@ -796,6 +806,7 @@ export class ThreadStore extends EventEmitter {
       pinnedAt: null,
       bypassPermissions: false,
       autopilot: false,
+      chrome: false,
       // An imported Claude Code session was not started from a loop here, and
       // nothing in the transcript could tell us it was somewhere else.
       originLoop: null,
@@ -1076,10 +1087,11 @@ export class ThreadStore extends EventEmitter {
       pinnedAt,
       bypassPermissions: patch.bypassPermissions ?? existing.bypassPermissions,
       autopilot: patch.autopilot ?? existing.autopilot,
+      chrome: patch.chrome ?? existing.chrome,
     }
     this.db
       .prepare(
-        'UPDATE threads SET title = ?, model = ?, effort = ?, status = ?, updated_at = ?, archived_at = ?, pinned_at = ?, bypass_permissions = ?, autopilot = ? WHERE id = ?',
+        'UPDATE threads SET title = ?, model = ?, effort = ?, status = ?, updated_at = ?, archived_at = ?, pinned_at = ?, bypass_permissions = ?, autopilot = ?, chrome = ? WHERE id = ?',
       )
       .run(
         updated.title,
@@ -1091,6 +1103,7 @@ export class ThreadStore extends EventEmitter {
         updated.pinnedAt,
         updated.bypassPermissions ? 1 : 0,
         updated.autopilot ? 1 : 0,
+        updated.chrome ? 1 : 0,
         id,
       )
     this.emitChange({ entity: 'thread', action: 'updated', threadId: id })
@@ -2485,6 +2498,7 @@ function toThreadRecord(row: ThreadRow): ThreadRecord {
     pinnedAt: row.pinned_at ?? null,
     bypassPermissions: (row.bypass_permissions ?? 0) !== 0,
     autopilot: (row.autopilot ?? 0) !== 0,
+    chrome: (row.chrome ?? 0) !== 0,
     originLoop: row.origin_loop ?? null,
     originAim: row.origin_aim ?? null,
     originKey: row.origin_key ?? null,

@@ -1084,6 +1084,19 @@ export const MIGRATIONS: Migration[] = [
     compatibleDownTo: 35,
     up: `ALTER TABLE threads ADD COLUMN worktree_placement TEXT;`,
   },
+  {
+    // CLAUDE IN CHROME, per conversation (2026-12-07). 1 = the Claude session
+    // starts with the browser connection (`--chrome`), so the Chrome extension's
+    // tools are in the chat. Off unless a person turns it on (/chrome or the
+    // composer switch). Read only for Claude threads; written only through
+    // `ThreadStore.updateThread`.
+    // ADDITIVE (one column with a default): an older build never reads it and
+    // its INSERTs name their columns, so the v35 floor carries forward.
+    version: 45,
+    description: 'threads.chrome — the conversation runs with Claude in Chrome',
+    compatibleDownTo: 35,
+    up: `ALTER TABLE threads ADD COLUMN chrome INTEGER NOT NULL DEFAULT 0;`,
+  },
 ]
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0

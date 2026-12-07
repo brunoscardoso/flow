@@ -24,6 +24,7 @@ function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
     pinnedAt: null,
     bypassPermissions: false,
     autopilot: false,
+    chrome: false,
     additionalRoots: [],
     originLoop: 'find',
     originAim: 'tenant ids',

@@ -2250,3 +2250,38 @@ describe('ThreadStore worktree placement (v44)', () => {
     expect(() => store.setWorktreePlacement('nope', 'own')).toThrow(/unknown thread/)
   })
 })
+
+describe('ThreadStore Claude in Chrome (v45)', () => {
+  let tempDir: string
+  let db: FlowDatabase
+  let store: ThreadStore
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'flow-thread-store-chrome-'))
+    db = openDatabase(join(tempDir, 'flow.sqlite'))
+    store = new ThreadStore(db)
+  })
+  afterEach(() => {
+    db.close()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  it('starts off for a new thread', () => {
+    expect(store.createThread({ projectRoot: ROOT_A }).chrome).toBe(false)
+  })
+
+  it('turns on and off through updateThread, and survives a re-read', () => {
+    const thread = store.createThread({ projectRoot: ROOT_A })
+    expect(store.updateThread(thread.id, { chrome: true }).chrome).toBe(true)
+    expect(store.getThread(thread.id)?.chrome).toBe(true)
+    expect(store.updateThread(thread.id, { chrome: false }).chrome).toBe(false)
+    expect(store.getThread(thread.id)?.chrome).toBe(false)
+  })
+
+  it('is left alone by a patch that does not name it', () => {
+    const thread = store.createThread({ projectRoot: ROOT_A })
+    store.updateThread(thread.id, { chrome: true })
+    store.updateThread(thread.id, { title: 'renamed', autopilot: true })
+    expect(store.getThread(thread.id)?.chrome).toBe(true)
+  })
+})
