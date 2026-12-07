@@ -536,6 +536,7 @@ function toThreadSummary(
     pinnedAt: record.pinnedAt,
     bypassPermissions: record.bypassPermissions,
     autopilot: record.autopilot,
+    chrome: record.chrome,
     additionalRoots,
     originLoop: record.originLoop,
     originAim: record.originAim,
