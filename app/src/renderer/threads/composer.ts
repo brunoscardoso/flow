@@ -81,6 +81,14 @@ import type { MessageAttachmentInput, RuntimeContextChoice } from '../../shared/
 import { attachedWhileHiddenToast } from './attach-feedback'
 import { rejectReasonMessage } from './text-file-attach'
 import {
+  CHROME_SWITCH_FAILED,
+  chromeCommandAnswer,
+  chromeFace,
+  parseChromeCommand,
+  withChromeCommand,
+  type ChromeRequest,
+} from './chrome-command'
+import {
   ATTACH_ACCEPT,
   attachmentFilesFromDataTransfer,
   batchIsEmpty,
@@ -206,6 +214,9 @@ export class Composer {
   /** Autopilot for THIS conversation (its own column, off by default). */
   #autopilot = false
   #autopilotButton!: HTMLButtonElement
+  /** Claude in Chrome for this chat — shown in Claude chats only. */
+  #chromeButton!: HTMLButtonElement
+  #chrome = false
   /** The chat's connectors (plan_connectors, Phase 6) — hidden off Claude. */
   #connectorChip: ConnectorChipHandle = createConnectorChip({ mode: 'thread', className: 'fl-composer-switch' })
   /** Whether THIS conversation skips the ask before the agent acts. */
@@ -614,6 +625,14 @@ export class Composer {
     this.#autopilotButton.addEventListener('click', () => {
       void this.#toggleAutopilot()
     })
+    this.#chromeButton = document.createElement('button')
+    this.#chromeButton.type = 'button'
+    this.#chromeButton.className = 'fl-composer-switch fl-composer-chrome'
+    // Hidden until the runtime is known to be Claude — the only one with it.
+    this.#chromeButton.hidden = true
+    this.#chromeButton.addEventListener('click', () => {
+      void this.#runChromeCommand('toggle')
+    })
     this.#paintSwitches()
 
     // Live model indicator — sits next to the model picker and reads
@@ -765,6 +784,7 @@ export class Composer {
     controls.appendChild(this.#modelEffort.element)
     controls.appendChild(this.#askingButton)
     controls.appendChild(this.#autopilotButton)
+    controls.appendChild(this.#chromeButton)
     controls.appendChild(this.#connectorChip.element)
     controls.appendChild(attachButton)
     controls.appendChild(captureButton)
@@ -951,6 +971,7 @@ export class Composer {
     // write's answer arrives as exactly such a refresh.
     this.#autopilot = thread?.autopilot === true
     this.#bypass = thread?.bypassPermissions === true
+    this.#chrome = thread?.chrome === true
     if (switched) this.#closeAskConfirm()
     this.#paintSwitches()
     this.#dirCache.clear()
@@ -1068,6 +1089,7 @@ export class Composer {
     this.#threadProvider = null
     // The per-chat connector list is Claude's only; hidden until the runtime is known.
     this.#connectorChip.setAvailable(false)
+    this.#chromeButton.hidden = true
     this.#syncEnabled()
     const getProjectProvider = window.flow.settings.getProjectProvider
     if (root === null || getProjectProvider === undefined) return
@@ -1076,6 +1098,7 @@ export class Composer {
         if (this.#threadProviderRoot !== root) return // the composer moved on
         this.#threadProvider = provider
         this.#connectorChip.setAvailable(provider === 'claude')
+        this.#chromeButton.hidden = provider !== 'claude'
         this.#syncEnabled()
       })
       .catch((error: unknown) => console.warn('flow: could not read the thread runtime', error))
@@ -1210,6 +1233,42 @@ export class Composer {
     }
     paint(this.#askingButton, askingFace(this.#bypass))
     paint(this.#autopilotButton, autopilotFace(this.#autopilot))
+    paint(this.#chromeButton, chromeFace(this.#chrome))
+  }
+
+  /**
+   * Answer `/chrome` (or the switch) for this chat: store the thread's flag,
+   * which main reads when it starts the next Claude session, and say what
+   * happened. Nothing is sent to the agent.
+   */
+  async #runChromeCommand(request: ChromeRequest): Promise<void> {
+    const thread = this.#thread
+    if (thread === null) return
+    const answer = chromeCommandAnswer({ provider: this.#threadProvider, current: this.#chrome, request })
+    if (answer.next !== null) {
+      if (this.#chromeButton !== undefined) this.#chromeButton.disabled = true
+      try {
+        const updated = await window.flow.threads.update({ threadId: thread.id, patch: { chrome: answer.next } })
+        if (this.#thread?.id === updated.id) this.setThread(updated)
+      } catch (error) {
+        console.warn('[composer] could not change Claude in Chrome', error)
+        this.#notifySwitchFailed(CHROME_SWITCH_FAILED)
+        return
+      } finally {
+        this.#paintSwitches()
+      }
+    }
+    document.dispatchEvent(
+      new CustomEvent('flow:notify', {
+        detail: {
+          kind: 'state-change',
+          rootId: '',
+          title: answer.title,
+          body: answer.body,
+          timestamp: new Date().toISOString(),
+        },
+      }),
+    )
   }
 
   /** Turning asking off is confirmed; turning it back on is not. */
@@ -1330,6 +1389,18 @@ export class Composer {
 
   async #send(): Promise<void> {
     const text = this.#textarea.value.trim()
+    // `/chrome` is answered here, never sent: the SDK has no such command, and
+    // the agent would only reply that it isn't available (chrome-command.ts).
+    const chromeRequest = parseChromeCommand(text)
+    if (chromeRequest !== null && this.#thread !== null) {
+      this.#textarea.value = ''
+      this.#saveDraft(this.#thread.id, '')
+      this.#autoGrow()
+      this.#closeCommand()
+      this.#syncEnabled()
+      await this.#runChromeCommand(chromeRequest)
+      return
+    }
     // Attached context/blueprint chips OR image attachments are sendable on their
     // own — the attachment is the message even with no typed text (#152, #456). NOTE:
     // a working turn is NOT refused here — it's queued below (#472).
@@ -2236,17 +2307,20 @@ export class Composer {
     // fetch that raced IDE provisioning used to freeze the /-popup empty for
     // the whole thread. An empty result is returned but not trusted — the next
     // trigger refetches until commands actually exist.
+    // `/chrome` joins the project's commands in a Claude chat — added on every
+    // read, not cached, because the runtime may be learned after the list was.
     if (this.#commands && this.#commands.length > 0) {
-      return this.#commands
+      return withChromeCommand(this.#commands, this.#threadProvider)
     }
     try {
       const commands = await window.flow.project.listCommands({
         rootPath: this.#thread.projectRoot,
       })
       this.#commands = commands
+      const offered = withChromeCommand(commands, this.#threadProvider)
       // The one list every command highlight reads (command-names.ts).
-      publishCommandNames(commands)
-      return commands
+      publishCommandNames(offered)
+      return offered
     } catch (error) {
       console.warn('flow: listCommands failed', error)
       return []

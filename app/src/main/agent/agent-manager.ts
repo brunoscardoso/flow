@@ -597,6 +597,13 @@ interface ClaudeThreadSession {
    * and the next turn restarts the resting session with the thread's mode.
    */
   bypassPermissions: boolean
+  /**
+   * Whether this session was started with Claude in Chrome. The connection is
+   * chosen when the CLI starts and cannot be switched live, so when it
+   * disagrees with the thread the next turn restarts the resting session —
+   * resuming the same conversation, now with (or without) the browser tools.
+   */
+  chrome: boolean
 }
 
 interface RuntimeThreadSession {
@@ -1620,7 +1627,9 @@ export class AgentManager extends EventEmitter {
     // take live (plan_connectors note 3) — the same stand-down.
     const connectorsDiffer =
       session.provider === 'claude' && session.connectorsKey !== connectorsKey(this.#connectorsOff(threadId))
-    if (!permissionsDiffer && !connectorsDiffer && session.projectsKey === projectsKey(this.#sessionRoots(threadId))) {
+    // Claude in Chrome switched for this chat — the same stand-down.
+    const chromeDiffers = session.provider === 'claude' && thread !== null && session.chrome !== thread.chrome
+    if (!permissionsDiffer && !connectorsDiffer && !chromeDiffers && session.projectsKey === projectsKey(this.#sessionRoots(threadId))) {
       return false
     }
     const status = this.threadStore.getThread(threadId)?.status ?? null
@@ -1883,6 +1892,14 @@ export class AgentManager extends EventEmitter {
         deniedMcpServers: offConnectors.map((serverName) => ({ serverName })),
       }
     }
+    // CLAUDE IN CHROME, when this chat turned it on. The bundled CLI's
+    // `--chrome` loads the `claude-in-chrome` server and its browser tools
+    // (verified against 2.1.295: 22 `mcp__claude-in-chrome__*` tools, server
+    // `connected`). Claude Code's own `/chrome` does not exist under the SDK,
+    // which is why the composer answers it and this flag carries the choice.
+    if (thread.chrome) {
+      options.extraArgs = { ...(options.extraArgs ?? {}), chrome: null }
+    }
     const query = queryFn({ prompt: input, options })
 
     const session: ThreadSession = {
@@ -1896,6 +1913,7 @@ export class AgentManager extends EventEmitter {
       projectsKey: projectsKey(this.#sessionRoots(thread.id)),
       connectorsKey: connectorsKey(offConnectors),
       bypassPermissions: thread.bypassPermissions,
+      chrome: thread.chrome,
     }
     this.sessions.set(thread.id, session)
 

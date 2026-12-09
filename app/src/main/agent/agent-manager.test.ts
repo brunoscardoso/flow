@@ -686,6 +686,74 @@ describe('AgentManager', () => {
       await flushMicrotasks()
     })
 
+    function extraArgsOf(queryFn: jest.Mock, call: number): Options['extraArgs'] {
+      return (queryFn.mock.calls[call] as unknown as [{ options: Options }])[0].options.extraArgs
+    }
+
+    it('a chat with Claude in Chrome on starts its session with the browser connection', async () => {
+      const { fakes, queryFn, manager } = harness()
+      const thread = store.createThread({ projectRoot: tempDir })
+      store.updateThread(thread.id, { chrome: true })
+
+      await manager.sendMessage(thread.id, 'go')
+      await flushMicrotasks()
+
+      expect(queryFn).toHaveBeenCalledTimes(1)
+      expect(extraArgsOf(queryFn, 0)).toEqual(expect.objectContaining({ chrome: null }))
+
+      manager.dispose()
+      fakes.forEach((fake) => fake.release())
+      await flushMicrotasks()
+    })
+
+    it('a chat with it off passes no chrome flag', async () => {
+      const { fakes, queryFn, manager } = harness()
+      const thread = store.createThread({ projectRoot: tempDir })
+      await manager.sendMessage(thread.id, 'go')
+      await flushMicrotasks()
+      // The positive first (#28): a session was started.
+      expect(queryFn).toHaveBeenCalledTimes(1)
+      expect(Object.keys(extraArgsOf(queryFn, 0) ?? {})).not.toContain('chrome')
+      manager.dispose()
+      fakes.forEach((fake) => fake.release())
+      await flushMicrotasks()
+    })
+
+    it('turning Claude in Chrome on restarts the resting session on the next turn, with the flag', async () => {
+      const { fakes, queryFn, manager } = harness()
+      const thread = store.createThread({ projectRoot: tempDir })
+      await manager.sendMessage(thread.id, 'go')
+      await flushMicrotasks()
+      expect(queryFn).toHaveBeenCalledTimes(1)
+      expect(Object.keys(extraArgsOf(queryFn, 0) ?? {})).not.toContain('chrome')
+
+      store.updateThread(thread.id, { chrome: true, status: 'idle' })
+      await manager.sendMessage(thread.id, 'again')
+      await flushMicrotasks()
+
+      expect(queryFn).toHaveBeenCalledTimes(2)
+      expect(extraArgsOf(queryFn, 1)).toEqual(expect.objectContaining({ chrome: null }))
+
+      manager.dispose()
+      fakes.forEach((fake) => fake.release())
+      await flushMicrotasks()
+    })
+
+    it('an unchanged chat keeps its session across turns', async () => {
+      const { fakes, queryFn, manager } = harness()
+      const thread = store.createThread({ projectRoot: tempDir })
+      store.updateThread(thread.id, { chrome: true })
+      await manager.sendMessage(thread.id, 'go')
+      await flushMicrotasks()
+      store.updateThread(thread.id, { status: 'idle' })
+      await manager.sendMessage(thread.id, 'again')
+      await flushMicrotasks()
+      expect(queryFn).toHaveBeenCalledTimes(1)
+      manager.dispose()
+      fakes.forEach((fake) => fake.release())
+      await flushMicrotasks()
+    })
+
     it('with no account, reads the inherited config folder the runtime itself reads', async () => {
       const previous = process.env['CLAUDE_CONFIG_DIR']
       process.env['CLAUDE_CONFIG_DIR'] = '/inherited/config'

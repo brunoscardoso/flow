@@ -182,6 +182,8 @@ export interface ThreadSummary {
   bypassPermissions: boolean
   /** Autopilot may chain this conversation's workflow — chosen per conversation. */
   autopilot: boolean
+  /** The Claude session runs with Claude in Chrome (the browser tools). Claude only. */
+  chrome: boolean
   /** Additional project roots this thread spans (#45); [] for single-project. */
   additionalRoots: string[]
   /**
@@ -892,6 +894,8 @@ export interface ThreadUpdate {
   bypassPermissions?: boolean
   /** true lets autopilot chain this conversation's workflow. */
   autopilot?: boolean
+  /** true starts this conversation's Claude session with Claude in Chrome. */
+  chrome?: boolean
 }
 
 export type MessageRole = 'user' | 'assistant' | 'system'
