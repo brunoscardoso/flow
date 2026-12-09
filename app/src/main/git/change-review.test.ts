@@ -11,12 +11,13 @@ import { join, resolve } from 'node:path'
 
 import {
   buildThreadChangeReview,
+  newestFirst,
   resolveThreadChangeReview,
   type ChangeCounts,
   type ChangeReviewGit,
   type ChangeReviewThreads,
 } from './change-review'
-import type { GitFileChange, GitStatus } from '../../shared/ipc-contract'
+import type { ChangeReviewFile, GitFileChange, GitStatus } from '../../shared/ipc-contract'
 
 const ROOT = resolve('/repo')
 
@@ -591,5 +592,67 @@ describe('the worktree link step is not the agent’s work (real git worktree)',
   it('filters nothing on the project tree itself (no link step there)', async () => {
     fs.symlinkSync(join(base, 'elsewhere'), join(main, 'loose-link'))
     expect(await paths(main, false)).toContain('loose-link')
+  })
+})
+
+describe('newest change on top (user request 2026-12-09)', () => {
+  const file = (filePath: string, changedAt?: number): ChangeReviewFile => ({
+    filePath,
+    status: 'modified',
+    staged: false,
+    added: null,
+    deleted: null,
+    binary: false,
+    touchedOnly: false,
+    ...(changedAt === undefined ? {} : { changedAt }),
+  })
+
+  it('puts the most recently written file first and files with no time last', () => {
+    const sorted = newestFirst([file('old.ts', 100), file('gone.ts'), file('new.ts', 300), file('mid.ts', 200)])
+    expect(sorted.map((f) => f.filePath)).toEqual(['new.ts', 'mid.ts', 'old.ts', 'gone.ts'])
+  })
+
+  it("keeps git's order for equal times, so a tie never shuffles the list", () => {
+    const sorted = newestFirst([file('b.ts', 100), file('a.ts', 100), file('x.ts'), file('w.ts')])
+    expect(sorted.map((f) => f.filePath)).toEqual(['b.ts', 'a.ts', 'x.ts', 'w.ts'])
+  })
+
+  it('orders a real worktree by when each file was last written, deleted files last', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(join(os.tmpdir(), 'flow-change-order-')))
+    try {
+      const at = (name: string, seconds: number) => {
+        fs.writeFileSync(join(root, name), name)
+        fs.utimesSync(join(root, name), seconds, seconds)
+      }
+      at('a-oldest.ts', 1_000)
+      at('b-newest.ts', 3_000)
+      at('c-middle.ts', 2_000)
+      const git: ChangeReviewGit = {
+        listUntrackedInDir: async () => [],
+        aheadFiles: async () => [],
+        upstreamOf: async () => null,
+        // git's own order: alphabetical, the deleted file first
+        status: async () => ({
+          ...status([
+            change({ filePath: '0-deleted.ts', state: 'deleted' }),
+            change({ filePath: 'a-oldest.ts' }),
+            change({ filePath: 'b-newest.ts', state: 'untracked' }),
+            change({ filePath: 'c-middle.ts' }),
+          ]),
+          rootId: root,
+        }),
+        changeCounts: async () => new Map(),
+      }
+      const review = await resolveThreadChangeReview(
+        git,
+        { reviewRootFor: () => ({ rootPath: root, ownWorktree: true }), listToolCallPaths: () => [] },
+        't1',
+      )
+      expect(review?.files.map((f) => f.filePath)).toEqual(['b-newest.ts', 'c-middle.ts', 'a-oldest.ts', '0-deleted.ts'])
+      expect(review?.files[0].changedAt).toBe(3_000_000)
+      expect(review?.files[3].changedAt).toBeUndefined()
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   })
 })

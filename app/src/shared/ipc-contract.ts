@@ -1787,6 +1787,9 @@ export interface ChangeReviewFile {
    *  but git reports NO net change. Informational only — never keep/rejectable,
    *  because git is the source of truth for what can be staged or discarded. */
   touchedOnly: boolean
+  /** When the file was last written (ms since epoch), for newest-first order.
+   *  Absent for a deleted file or one that could not be read. Additive. */
+  changedAt?: number
 }
 
 /** The change review for one thread's worktree. */

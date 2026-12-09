@@ -253,7 +253,7 @@ export async function resolveThreadChangeReview(
     await expandUntrackedDirs(git, rootPath, gitStatus),
   )
   const touchedPaths = threads.listToolCallPaths(threadId)
-  return buildThreadChangeReview({
+  const review = buildThreadChangeReview({
     threadId,
     rootId: rootPath,
     ownWorktree,
@@ -264,6 +264,43 @@ export async function resolveThreadChangeReview(
     aheadCommits: gitStatus?.ahead ?? 0,
     bound: upstream !== null,
   })
+  if (review.state !== 'uncommitted' || review.files.length === 0) return review
+  return { ...review, files: newestFirst(await withChangedAt(rootPath, review.files)) }
+}
+
+/**
+ * Each file's last write time, read in ONE parallel round of `lstat` (async,
+ * allowed-pattern #19). A deleted file, or one that cannot be read, gets none.
+ */
+async function withChangedAt(rootPath: string, files: ChangeReviewFile[]): Promise<ChangeReviewFile[]> {
+  return Promise.all(
+    files.map(async (file) => {
+      if (file.status === 'deleted') return file
+      const stats = await lstat(join(rootPath, file.filePath)).catch(() => null)
+      return stats === null ? file : { ...file, changedAt: stats.mtimeMs }
+    }),
+  )
+}
+
+/**
+ * The most recently written file first (user request 2026-12-09: "older on the
+ * bottom and new on top"). Files with no time (deleted, unreadable) go last;
+ * equal times keep git's order, so the list never shuffles on a tie.
+ */
+export function newestFirst(files: readonly ChangeReviewFile[]): ChangeReviewFile[] {
+  return files
+    .map((file, index) => ({ file, index }))
+    .sort((a, b) => {
+      const at = a.file.changedAt
+      const bt = b.file.changedAt
+      if (at !== bt) {
+        if (at === undefined) return 1
+        if (bt === undefined) return -1
+        return bt - at
+      }
+      return a.index - b.index
+    })
+    .map(({ file }) => file)
 }
 
 
