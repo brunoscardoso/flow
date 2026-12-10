@@ -10,19 +10,39 @@ import { join } from 'path'
 import type { CliRunResult } from '../agent/learn-session'
 import { announceFlowLinksChanged } from '../project/flow-link-events'
 import type { FlowArtifactChangedEvent } from '../../shared/ipc-contract'
+import { recordDraftCanvas } from '../drafts/drafts-ipc'
 import {
   ArtifactObserver,
   artifactDocFor,
   deriveArtifactKind,
   isArtifactFile,
   isOutsideArtifactSubdirs,
+  isOutsideWatchedDocDirs,
   isWalkthroughFile,
   makeMarkerPersister,
+  makeThreadDocumentRecorder,
+  registerArtifactChannels,
   parseNarrateResult,
   scanArtifacts,
   walkthroughStateFor,
   type ArtifactMarkerSink,
 } from './artifact-observer'
+
+// registerArtifactChannels requires electron lazily; fake the two members it
+// uses so the channel wiring runs under plain Node.
+const sent: Array<{ channel: string; payload: unknown }> = []
+const handlers = new Map<string, (event: unknown, request: unknown) => unknown>()
+jest.mock('electron', () => ({
+  ipcMain: {
+    handle: (channel: string, fn: (event: unknown, request: unknown) => unknown) => handlers.set(channel, fn),
+    removeHandler: (channel: string) => handlers.delete(channel),
+  },
+  BrowserWindow: {
+    getAllWindows: () => [
+      { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
+    ],
+  },
+}))
 
 describe('scanArtifacts', () => {
   let root: string
@@ -635,4 +655,205 @@ describe('ArtifactObserver (real chokidar)', () => {
 
     expect(events).toEqual([])
   }, 15_000)
+})
+
+
+describe('isOutsideWatchedDocDirs', () => {
+  const root = '/proj'
+  const outside = (rel: string): boolean => isOutsideWatchedDocDirs(root, join(root, rel))
+
+  it('keeps the root, flow, every watched folder and their direct files', () => {
+    for (const rel of [
+      '',
+      'flow',
+      'flow/discovery',
+      'flow/discovery/discovery_x_v1.md',
+      'flow/plans/plan_x_v1.md',
+      'flow/reviewed-code',
+      'flow/reviewed-code/review_x.md',
+      'flow/reviewed-pr/pr_1.md',
+      'flow/contracts/c.md',
+      'flow/resources/spec.pdf',
+      'flow/brain',
+      'flow/brain/features',
+      'flow/brain/features/a.md',
+      'flow/brain/errors/a.md',
+      'flow/brain/decisions/a.md',
+    ]) {
+      expect([rel, outside(rel)]).toEqual([rel, false])
+    }
+  })
+
+  it('prunes everything else', () => {
+    for (const rel of [
+      'node_modules',
+      '.git',
+      'src',
+      'flow/archive',
+      'flow/archive/x.md',
+      'flow/drafts',
+      'flow/brain/.raw',
+      'flow/brain/.structure',
+      'flow/plans/sub/deeper.md',
+      'flow/brain/features/sub/x.md',
+    ]) {
+      expect([rel, outside(rel)]).toEqual([rel, true])
+    }
+  })
+
+  it('never ignores a path outside the root', () => {
+    expect(isOutsideWatchedDocDirs(root, '/elsewhere/x')).toBe(false)
+  })
+})
+
+describe('makeThreadDocumentRecorder', () => {
+  function makeSink(owner: string | null = 'thread-1'): {
+    sink: ArtifactMarkerSink
+    appended: Array<{ threadId: string; content: string }>
+  } {
+    const appended: Array<{ threadId: string; content: string }> = []
+    const existing = new Set<string>()
+    return {
+      appended,
+      sink: {
+        owningThreadFor: () => owner,
+        hasMarker: (threadId, content) => existing.has(`${threadId}\n${content}`),
+        append: (threadId, content) => {
+          existing.add(`${threadId}\n${content}`)
+          appended.push({ threadId, content })
+        },
+      },
+    }
+  }
+  const REVIEW = { rootId: '/root', kind: 'code-review' as const, path: 'flow/reviewed-code/review_x.md', mtime: 1 }
+
+  it('appends once per (thread, path); appended is true only on the first write', () => {
+    const { sink, appended } = makeSink()
+    const record = makeThreadDocumentRecorder(sink)
+    expect(record(REVIEW)).toEqual({ threadId: 'thread-1', appended: true })
+    expect(record({ ...REVIEW, mtime: 2 })).toEqual({ threadId: 'thread-1', appended: false })
+    expect(appended).toEqual([{ threadId: 'thread-1', content: '[artifact] code-review flow/reviewed-code/review_x.md' }])
+  })
+
+  it('does not re-append when the store already holds the row (a fresh recorder after restart)', () => {
+    const { sink, appended } = makeSink()
+    makeThreadDocumentRecorder(sink)(REVIEW)
+    expect(makeThreadDocumentRecorder(sink)(REVIEW)).toEqual({ threadId: 'thread-1', appended: false })
+    expect(appended).toHaveLength(1)
+  })
+
+  it('no owner (or no sink) means no marker', () => {
+    const none = makeSink(null)
+    expect(makeThreadDocumentRecorder(none.sink)(REVIEW)).toEqual({ threadId: null, appended: false })
+    expect(none.appended).toEqual([])
+    expect(makeThreadDocumentRecorder(null)(REVIEW)).toEqual({ threadId: null, appended: false })
+  })
+
+  it('asks the writer of writtenPath, and carries the root of an attached project', () => {
+    const asked: string[] = []
+    const { sink, appended } = makeSink()
+    sink.owningThreadFor = (_root, path) => {
+      asked.push(path)
+      return 'thread-1'
+    }
+    sink.primaryRootOf = () => '/primary'
+    makeThreadDocumentRecorder(sink)({
+      rootId: '/other',
+      kind: 'ui-draft',
+      path: 'flow/drafts/c',
+      writtenPath: 'flow/drafts/c/layout.json',
+      mtime: 1,
+    })
+    expect(asked).toEqual(['flow/drafts/c/layout.json'])
+    expect(appended[0].content).toBe('[artifact] ui-draft flow/drafts/c @/other')
+  })
+})
+
+describe('recordDraftCanvas', () => {
+  let root: string
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'draft-rec-'))
+    mkdirSync(join(root, 'flow', 'drafts', 'checkout'), { recursive: true })
+    writeFileSync(join(root, 'flow', 'drafts', 'checkout', 'layout.json'), '{}')
+  })
+  afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  const event = (): import('../../shared/ui-drafts').DraftsChangedEvent =>
+    ({ rootPath: root, canvas: 'checkout', files: ['layout.json'] }) as import('../../shared/ui-drafts').DraftsChangedEvent
+
+  it('records the canvas folder once for its writer thread', async () => {
+    const appended: string[] = []
+    const record = makeThreadDocumentRecorder({
+      owningThreadFor: () => 'thread-1',
+      hasMarker: (_t, content) => appended.includes(content),
+      append: (_t, content) => void appended.push(content),
+    })
+    expect(await recordDraftCanvas(record, event())).toEqual({ threadId: 'thread-1', appended: true })
+    expect(await recordDraftCanvas(record, event())).toEqual({ threadId: 'thread-1', appended: false })
+    expect(appended).toEqual(['[artifact] ui-draft flow/drafts/checkout'])
+  })
+
+  it('records nothing when no thread wrote it', async () => {
+    const appended: string[] = []
+    const record = makeThreadDocumentRecorder({
+      owningThreadFor: () => null,
+      hasMarker: () => false,
+      append: (_t, content) => void appended.push(content),
+    })
+    expect(await recordDraftCanvas(record, event())).toEqual({ threadId: null, appended: false })
+    expect(appended).toEqual([])
+  })
+})
+
+describe('a review document and the chat cards', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'artifact-review-'))
+    sent.length = 0
+  })
+  afterEach(() => rmSync(dir, { recursive: true, force: true }))
+
+  it('scanArtifacts / flow:listArtifacts list card kinds only', async () => {
+    mkdirSync(join(dir, 'flow', 'reviewed-code'), { recursive: true })
+    mkdirSync(join(dir, 'flow', 'plans'), { recursive: true })
+    writeFileSync(join(dir, 'flow', 'reviewed-code', 'review_x.md'), '# r')
+    writeFileSync(join(dir, 'flow', 'plans', 'plan_x_v1.md'), '# p')
+    expect(scanArtifacts(dir).map((e) => e.path)).toEqual(['flow/plans/plan_x_v1.md'])
+  })
+
+  it('records a marker and announces threads:artifactsChanged, with NO flow:artifactChanged', async () => {
+    mkdirSync(join(dir, 'flow', 'reviewed-code'), { recursive: true })
+    const roots = { getRoots: () => [{ rootPath: dir }], onRootsChanged: () => () => undefined }
+    const appended: Array<{ threadId: string; content: string }> = []
+    const dispose = registerArtifactChannels({
+      roots: roots as never,
+      markers: {
+        owningThreadFor: () => 'thread-1',
+        hasMarker: () => false,
+        append: (threadId, content) => void appended.push({ threadId, content }),
+      },
+    })
+    try {
+      await new Promise((r) => setTimeout(r, 500))
+      writeFileSync(join(dir, 'flow', 'reviewed-code', 'review_x.md'), '# Review\n')
+      const deadline = Date.now() + 10_000
+      while (appended.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100))
+      // Positive first (allowed-pattern #28): the recorder and the broadcast DID run.
+      expect(appended).toEqual([{ threadId: 'thread-1', content: '[artifact] code-review flow/reviewed-code/review_x.md' }])
+      expect(sent.filter((m) => m.channel === 'threads:artifactsChanged')).toEqual([
+        { channel: 'threads:artifactsChanged', payload: { threadId: 'thread-1' } },
+      ])
+      // …and only then the absence: the chat never hears of it.
+      expect(sent.filter((m) => m.channel === 'flow:artifactChanged')).toEqual([])
+
+      // flow:listArtifacts still lists card kinds only.
+      writeFileSync(join(dir, 'flow', 'reviewed-code', 'review_y.md'), '# r2')
+      mkdirSync(join(dir, 'flow', 'plans'), { recursive: true })
+      writeFileSync(join(dir, 'flow', 'plans', 'plan_x_v1.md'), '# p')
+      const list = (await handlers.get('flow:listArtifacts')!(null, { rootId: dir })) as { artifacts: Array<{ path: string }> }
+      expect(list.artifacts.map((a) => a.path)).toEqual(['flow/plans/plan_x_v1.md'])
+    } finally {
+      dispose()
+    }
+  }, 20_000)
 })

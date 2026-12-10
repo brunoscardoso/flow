@@ -15,7 +15,7 @@
  * conversation-pane.ts) share this ONE classification so the two can never
  * drift — the same shared-classifier shape as turn-failure.ts (#1048).
  */
-import type { FlowArtifactKind } from './ipc-contract'
+import type { FlowArtifactKind, ThreadArtifactKind } from './ipc-contract'
 
 /** Machine-parseable prefix of a persisted artifact-marker system row. */
 export const ARTIFACT_MARKER_PREFIX = '[artifact]'
@@ -41,11 +41,50 @@ const ROOT_SEPARATOR = ' @'
  *  or a Windows drive), so a doc named `my @idea.md` stays one path. */
 const ROOT_SEPARATOR_PATTERN = / @(?=\/|[A-Za-z]:[\\/])/
 
-const MARKER_KINDS: ReadonlySet<string> = new Set<FlowArtifactKind>([
+/**
+ * The card kinds: the only kinds that render as an inline ArtifactCard. A
+ * marker of any other kind is a thread document for the drawer, never a card
+ * in the chat — so `parseArtifactMarker` answers these kinds alone.
+ */
+const CARD_MARKER_KINDS: ReadonlySet<string> = new Set<FlowArtifactKind>([
   'discovery',
   'plan',
   'brainstorm',
 ])
+
+/**
+ * Every kind a thread can list in its artifacts drawer (a superset of the card
+ * kinds). Exported so the drawer's reader and the marker writer name the same
+ * set; the chat's card renderer never reads it.
+ */
+export const THREAD_ARTIFACT_KINDS: ReadonlySet<string> = new Set<ThreadArtifactKind>([
+  'discovery',
+  'plan',
+  'brainstorm',
+  'artifact-page',
+  'ui-draft',
+  'code-review',
+  'pr-review',
+  'contract',
+  'note',
+  'resource',
+])
+
+/** A marker row's fields before its kind is checked against a set of kinds. */
+interface RawArtifactMarker {
+  kind: string
+  path: string
+  root?: string
+}
+
+/** A marker for the thread-artifacts drawer: any thread-document kind. */
+export interface ThreadArtifactMarker {
+  kind: ThreadArtifactKind
+  /** Root-relative posix path, as in `ArtifactMarker`. */
+  path: string
+  /** The project root when it is not the thread's own, as in `ArtifactMarker`. */
+  root?: string
+}
 
 /**
  * Serialize a marker row's content: `[artifact] <kind> <path>`, plus
@@ -53,18 +92,23 @@ const MARKER_KINDS: ReadonlySet<string> = new Set<FlowArtifactKind>([
  * appended ONLY then, so a doc in the thread's own project keeps the exact
  * content it always had — the once-per-(thread, docPath) dedupe compares
  * content, and a new spelling would re-mark every doc an old row already holds.
+ * The kind is spelled the same for every kind, so the wider kind union adds no
+ * new spelling: an old card kind writes exactly the bytes it always wrote.
  */
-export function formatArtifactMarker(kind: FlowArtifactKind, path: string, root?: string): string {
+export function formatArtifactMarker(kind: ThreadArtifactKind, path: string, root?: string): string {
   const base = `${ARTIFACT_MARKER_PREFIX} ${kind} ${path}`
   return root === undefined || root === '' ? base : `${base}${ROOT_SEPARATOR}${root}`
 }
 
 /**
- * Parse a persisted system row back into a marker, or null when the row is not
- * a marker (any other system note) or is malformed (unknown kind, no path —
- * such rows fall back to rendering as plain system lines, never crash).
+ * The ONE grammar reader for a marker row: prefix, kind token, path, optional
+ * root. It accepts any kind token and leaves the kind check to its callers, so
+ * the card reader and the drawer reader cannot disagree on the syntax. Null
+ * when the row is not a marker (any other system note) or is malformed (no
+ * kind, no path — such rows fall back to rendering as plain system lines,
+ * never crash).
  */
-export function parseArtifactMarker(content: string): ArtifactMarker | null {
+function readArtifactMarker(content: string): RawArtifactMarker | null {
   if (!content.startsWith(`${ARTIFACT_MARKER_PREFIX} `)) return null
   const rest = content.slice(ARTIFACT_MARKER_PREFIX.length + 1).trim()
   const separator = rest.indexOf(' ')
@@ -77,6 +121,38 @@ export function parseArtifactMarker(content: string): ArtifactMarker | null {
   const at = tail.search(ROOT_SEPARATOR_PATTERN)
   const path = (at === -1 ? tail : tail.slice(0, at)).trim()
   const root = at === -1 ? '' : tail.slice(at + ROOT_SEPARATOR.length).trim()
-  if (!MARKER_KINDS.has(kind) || path.length === 0) return null
-  return root.length > 0 ? { kind: kind as FlowArtifactKind, path, root } : { kind: kind as FlowArtifactKind, path }
+  if (path.length === 0) return null
+  return root.length > 0 ? { kind, path, root } : { kind, path }
+}
+
+/**
+ * Parse a persisted system row back into a CARD marker, or null when the row is
+ * not a marker, is malformed, or names a kind that is not a card kind. Only
+ * discovery, plan and brainstorm ever become inline cards; a review or a note
+ * row answers null here, so it can never render as a card.
+ */
+export function parseArtifactMarker(content: string): ArtifactMarker | null {
+  const marker = readArtifactMarker(content)
+  if (marker === null || !CARD_MARKER_KINDS.has(marker.kind)) return null
+  return marker.root === undefined
+    ? { kind: marker.kind as FlowArtifactKind, path: marker.path }
+    : { kind: marker.kind as FlowArtifactKind, path: marker.path, root: marker.root }
+}
+
+/**
+ * Parse a persisted system row back into a THREAD-DOCUMENT marker, for the
+ * artifacts drawer. Accepts every thread-artifact kind, the card kinds included.
+ * Null for the same reasons as `parseArtifactMarker`, and for an unknown kind.
+ */
+export function parseThreadArtifactMarker(content: string): ThreadArtifactMarker | null {
+  const marker = readArtifactMarker(content)
+  if (marker === null || !THREAD_ARTIFACT_KINDS.has(marker.kind)) return null
+  return marker.root === undefined
+    ? { kind: marker.kind as ThreadArtifactKind, path: marker.path }
+    : { kind: marker.kind as ThreadArtifactKind, path: marker.path, root: marker.root }
+}
+
+/** True when a persisted system row is a thread-document marker of any kind. */
+export function isThreadArtifactMarker(content: string): boolean {
+  return parseThreadArtifactMarker(content) !== null
 }

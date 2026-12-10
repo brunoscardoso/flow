@@ -147,7 +147,11 @@ import {
   learningFirstWaiting,
   type LearningFirstState,
 } from '../../shared/basic-discovery'
-import { parseArtifactMarker, type ArtifactMarker } from '../../shared/artifact-marker'
+import {
+  isThreadArtifactMarker,
+  parseArtifactMarker,
+  type ArtifactMarker,
+} from '../../shared/artifact-marker'
 import { chatLearnKey, parseChatLearnMarker, type ChatLearnMarker } from '../../shared/chat-learn-marker'
 import { chatLearnCard, paintChatLearnCard } from './chat-learn-card'
 import { parseFolderBehindMarker } from '../../shared/folder-behind-marker'
@@ -284,6 +288,21 @@ function turnRoleFor(entry: HistoryEntry): TurnRole {
     return { kind: 'assistant', messageId: entry.message.id }
   }
   return { kind: 'break' }
+}
+
+/**
+ * A marker row that lists a document in the thread-artifacts drawer and is
+ * NOT a chat card (a review, a note, an artifact page, a canvas…). The chat
+ * never shows these: the drawer is their only surface (plan thread_artifacts,
+ * note 9). Card markers (discovery / plan / brainstorm) answer false and keep
+ * rendering exactly as before.
+ */
+function isDrawerOnlyMarker(message: ThreadMessage): boolean {
+  return (
+    message.role === 'system' &&
+    isThreadArtifactMarker(message.content) &&
+    parseArtifactMarker(message.content) === null
+  )
 }
 
 /**
@@ -1747,7 +1766,11 @@ export class ConversationPane {
       this.#historyFetchLimit !== undefined && messages.length >= this.#historyFetchLimit
     this.#oldestLoadedAt = messages[0]?.createdAt ?? null
     const entries: HistoryEntry[] = [
-      ...messages.map((message): HistoryEntry => ({
+      // Drawer-only marker rows are left out HERE, before the window, the
+      // "Show earlier" count and the request folding see them — a row nobody
+      // can see must not be counted as one. The truncation check above still
+      // reads the raw page, which is what the bounded read returned.
+      ...messages.filter((message) => !isDrawerOnlyMarker(message)).map((message): HistoryEntry => ({
         kind: 'message',
         at: message.createdAt,
         message,
@@ -3020,6 +3043,15 @@ export class ConversationPane {
       const marker = parseArtifactMarker(message.content)
       if (marker !== null) {
         return this.#markerEntry(marker, message)
+      }
+      // A thread-document marker that is not a card belongs to the drawer
+      // alone. History filters these out before it builds entries; this is the
+      // guard for any other path, so such a row can never fall through to a
+      // plain system line showing its raw marker text.
+      if (isDrawerOnlyMarker(message)) {
+        const hidden = entryWrapper('system', document.createElement('div'))
+        hidden.hidden = true
+        return hidden
       }
       // The folder this conversation works in was behind its remote branch when
       // it began (user, 2026-10-12). Main writes the row; the card reads the

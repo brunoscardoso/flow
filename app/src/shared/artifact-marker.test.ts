@@ -4,7 +4,9 @@
 import {
   ARTIFACT_MARKER_PREFIX,
   formatArtifactMarker,
+  isThreadArtifactMarker,
   parseArtifactMarker,
+  parseThreadArtifactMarker,
 } from './artifact-marker'
 
 describe('formatArtifactMarker', () => {
@@ -70,5 +72,47 @@ describe('parseArtifactMarker', () => {
     expect(parseArtifactMarker('[artifact] contract flow/contracts/x.md')).toBeNull()
     expect(parseArtifactMarker('[artifact] plan')).toBeNull()
     expect(parseArtifactMarker('[artifact] plan   ')).toBeNull()
+  })
+})
+
+describe('thread-artifact markers (drawer kinds)', () => {
+  it('old card rows parse and format byte-for-byte as before', () => {
+    for (const [kind, path] of [
+      ['discovery', 'flow/discovery/discovery_x_v1.md'],
+      ['plan', 'flow/plans/plan_x_v1.md'],
+      ['brainstorm', 'flow/brainstorms/brainstorm_x_v1.md'],
+    ] as const) {
+      const plain = `[artifact] ${kind} ${path}`
+      expect(formatArtifactMarker(kind, path)).toBe(plain)
+      expect(parseArtifactMarker(plain)).toEqual({ kind, path })
+      expect(formatArtifactMarker(kind, path, '/Users/me/other')).toBe(`${plain} @/Users/me/other`)
+      expect(parseArtifactMarker(`${plain} @/Users/me/other`)).toEqual({ kind, path, root: '/Users/me/other' })
+    }
+  })
+
+  it('every new kind is never a card, always a thread-artifact marker', () => {
+    for (const kind of ['artifact-page', 'ui-draft', 'code-review', 'pr-review', 'contract', 'note', 'resource'] as const) {
+      const content = formatArtifactMarker(kind, 'flow/x/y.md')
+      expect(parseArtifactMarker(content)).toBeNull()
+      expect(parseThreadArtifactMarker(content)).toEqual({ kind, path: 'flow/x/y.md' })
+      expect(isThreadArtifactMarker(content)).toBe(true)
+    }
+    expect(parseThreadArtifactMarker('[artifact] ui-draft flow/drafts/c @/Users/me/other')).toEqual({
+      kind: 'ui-draft',
+      path: 'flow/drafts/c',
+      root: '/Users/me/other',
+    })
+  })
+
+  it('card kinds are also thread-artifact markers', () => {
+    expect(isThreadArtifactMarker('[artifact] plan flow/plans/plan_x_v1.md')).toBe(true)
+  })
+
+  it('a non-marker, malformed or unknown-kind row is neither', () => {
+    for (const content of ['Session started', '[artifact]', '[artifact] plan', '[artifact] bogus flow/x.md']) {
+      expect(parseThreadArtifactMarker(content)).toBeNull()
+      expect(isThreadArtifactMarker(content)).toBe(false)
+      expect(parseArtifactMarker(content)).toBeNull()
+    }
   })
 })

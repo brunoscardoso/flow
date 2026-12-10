@@ -31,6 +31,16 @@ import { type RailItem, resolveRailItem } from './sidetab-state'
  */
 export const SOURCE_CONTROL_VISIBILITY_EVENT = 'flow:source-control-visibility'
 
+/**
+ * The thread-artifacts drawer's two layout seams. The drawer ANNOUNCES its
+ * visibility (`{ visible }`) and the shell records it with the layout; when a
+ * stored layout is applied the shell SENDS the saved state (`{ open }`) and the
+ * drawer obeys. Named here, beside the field they keep, so the shell does not
+ * have to import a view to persist it.
+ */
+export const THREAD_ARTIFACTS_VISIBILITY_EVENT = 'flow:thread-artifacts-visibility'
+export const THREAD_ARTIFACTS_SET_OPEN_EVENT = 'flow:set-thread-artifacts'
+
 export interface ShellLayoutState {
   splits: Record<string, number[]>
   collapsed: Record<string, boolean>
@@ -53,6 +63,9 @@ export interface ShellLayoutState {
   activeRailItem?: RailItem
   /** Whether the activity bar sidebar is open (default: true). */
   sidebarOpen?: boolean
+  /** Whether the thread-artifacts drawer beside the editor is open (default
+   *  false). Written from the drawer's own visibility announcement. */
+  threadArtifactsOpen?: boolean
 }
 
 /** Current per-root persistence shape (#580). rootId → that project's layout. */
@@ -154,6 +167,8 @@ export function normalizeLayoutState(parsed: unknown): ShellLayoutState {
       ? candidate.activeRailItem
       : resolveRailItem(candidate.sideTab),
     sidebarOpen: typeof candidate.sidebarOpen === 'boolean' ? candidate.sidebarOpen : true,
+    threadArtifactsOpen:
+      typeof candidate.threadArtifactsOpen === 'boolean' ? candidate.threadArtifactsOpen : undefined,
   }
 }
 

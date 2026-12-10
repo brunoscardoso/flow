@@ -141,7 +141,7 @@ import { recordSlow, setSlowLogDirectory, watchEventLoopLag } from './ipc/slow-h
 import { configureCliHost } from './cli-host/client'
 import { CredentialsManager } from './credentials'
 import { FlowObserver, registerFlowChannels, rootsProviderFrom } from './flow/flow-observer'
-import { registerArtifactChannels } from './flow/artifact-observer'
+import { registerArtifactChannels, type ArtifactMarkerSink } from './flow/artifact-observer'
 import { handleWalkthroughPages, registerWalkthroughPageScheme } from './flow/walkthrough-page'
 import { registerDraftChannels } from './drafts/drafts-ipc'
 import { nodeDraftFs } from './drafts/draft-store'
@@ -3576,6 +3576,24 @@ const understandFeature = async (request: {
   disposeWalkthroughPages = handleWalkthroughPages({
     isKnownRoot: (rootPath) => addressableRoots.isAddressable(rootPath),
   })
+  // The one marker sink: the artifact observer (docs, reviews, notes) and the
+  // drafts channels (canvases) both record a thread's documents through it, so
+  // a document has one owner rule wherever it was seen (#1717, allowed-pattern #14).
+  const artifactMarkerSink: ArtifactMarkerSink = {
+    // #1717: the doc's WRITER thread is its only owner — never whatever
+    // happens to be on screen (live 2026-10-23: a discovery crossed into
+    // another thread that had the same project open).
+    // An ATTACHED project's doc is matched only by absolute path — through
+    // the project and, since `flow/` is a link, its physical form too.
+    owningThreadFor: (rootPath, path, observedAt) =>
+      threadStore.latestWriterThreadFor(rootPath, path, [realPathThroughLinksSync(join(rootPath, path))], observedAt),
+    // A doc in a project attached to the thread names its root in the marker.
+    primaryRootOf: (threadId) => threadStore.getThread(threadId)?.projectRoot ?? null,
+    hasMarker: (threadId, content) => threadStore.hasSystemMessage(threadId, content),
+    append: (threadId, content) => {
+      threadStore.appendMessage(threadId, 'system', content)
+    },
+  }
   // UI drafts (plan `ui_drafts`): canvas folders under flow/drafts/, served on
   // the same scheme's `drafts` host (above) and read, edited, undone and
   // versioned only through main's drafts store. One write ledger, so the
@@ -3584,6 +3602,8 @@ const understandFeature = async (request: {
     roots: rootsProviderFrom(projectRegistry),
     isKnownRoot: (rootPath) => addressableRoots.isAddressable(rootPath),
     store: { fs: nodeDraftFs, ledger: createDraftWriteLedger(), now: Date.now },
+    // An agent's canvas is listed in the drawer of the thread that wrote it.
+    markers: artifactMarkerSink,
   })
   // Artifact watcher (blueprint-interaction #563+#568): discovery/plan/brainstorm
   // doc adds/changes push flow:artifactChanged; learn:narrate spawns the bundled
@@ -3594,21 +3614,7 @@ const understandFeature = async (request: {
     // #1056: a doc observed while a thread is active leaves a durable marker
     // row at that transcript position, so its card renders INLINE (not in a
     // bottom pile) when the thread is reopened.
-    markers: {
-      // #1717: the doc's WRITER thread is its only owner — never whatever
-      // happens to be on screen (live 2026-10-23: a discovery crossed into
-      // another thread that had the same project open).
-      // An ATTACHED project's doc is matched only by absolute path — through
-      // the project and, since `flow/` is a link, its physical form too.
-      owningThreadFor: (rootPath, path, observedAt) =>
-        threadStore.latestWriterThreadFor(rootPath, path, [realPathThroughLinksSync(join(rootPath, path))], observedAt),
-      // A doc in a project attached to the thread names its root in the marker.
-      primaryRootOf: (threadId) => threadStore.getThread(threadId)?.projectRoot ?? null,
-      hasMarker: (threadId, content) => threadStore.hasSystemMessage(threadId, content),
-      append: (threadId, content) => {
-        threadStore.appendMessage(threadId, 'system', content)
-      },
-    },
+    markers: artifactMarkerSink,
   })
   // Blueprint data (flow/.blueprint/) read + watch + main-side derive. The
   // thread store backs the feature trace's best-effort prompt matching.

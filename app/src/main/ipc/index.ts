@@ -20,6 +20,8 @@ import { checkAttachRoots } from '../project/attach-roots'
 import { createAddressableRoots } from '../project/addressable-roots'
 import { app as electronApp, ipcMain, BrowserWindow, dialog, shell } from 'electron'
 import { readFileSync } from 'node:fs'
+import { open, readdir, realpath, stat } from 'node:fs/promises'
+import { listThreadArtifacts } from '../flow/thread-artifacts'
 import { cachedFileChanges } from '../store/tool-file-change-cache'
 import { join } from 'node:path'
 
@@ -105,6 +107,10 @@ import type { TerminalSource } from '../debug/debug-wiring'
 import { makeDebugSessionDeps } from '../debug/debug-wiring'
 import { writeDebugArtifact } from '../debug/debug-artifact'
 import { summaryText } from '../../shared/debug-timeline'
+
+/** A UI-draft canvas's mtime is the newest of its files; a canvas past this
+ *  many files is stat'ed only this far — enough to date a draft, bounded on main. */
+const DRAFT_CANVAS_MTIME_FILES = 200
 
 /** Quiet window before batched thread change events are broadcast. */
 const BROADCAST_DEBOUNCE_MS = 50
@@ -1249,6 +1255,61 @@ export function registerIpcHandlers(deps: IpcDependencies): () => void {
 
   handle('messages:append', ({ threadId, role, content }) =>
     threadStore.appendMessage(threadId, role, content),
+  )
+  // The thread's documents drawer: markers + a tool-call back-fill, bounded
+  // projections only (path strings, one-line markers), async fs (#18, #19).
+  handle('threads:artifacts', ({ threadId }) =>
+    listThreadArtifacts(threadId, {
+      listMarkerContents: (id) => threadStore.listArtifactMarkerContents(id),
+      listFileWritePaths: (id) => threadStore.listFileWritePaths(id),
+      listRoots: (id) => {
+        const record = threadStore.getThread(id)
+        if (!record) return []
+        const attached = new Map(threadStore.getThreadRootWorktrees(id).map((row) => [row.rootPath, row.worktreePath]))
+        return [
+          { rootPath: record.projectRoot, worktreePath: record.worktreePath ?? null },
+          ...threadStore.getThreadRoots(id).map((rootPath) => ({ rootPath, worktreePath: attached.get(rootPath) ?? null })),
+        ]
+      },
+      stat: async (path) => {
+        try {
+          const info = await stat(path)
+          return { mtimeMs: info.mtimeMs, isDirectory: info.isDirectory() }
+        } catch {
+          return null // a missing document is expected; the row is dropped
+        }
+      },
+      readHead: async (path, bytes) => {
+        try {
+          const handleFile = await open(path, 'r')
+          try {
+            const buffer = Buffer.alloc(bytes)
+            const { bytesRead } = await handleFile.read(buffer, 0, bytes, 0)
+            return buffer.subarray(0, bytesRead).toString('utf8')
+          } finally {
+            await handleFile.close()
+          }
+        } catch {
+          return null // unreadable head: the title falls back to the file name
+        }
+      },
+      listDirMtimes: async (path) => {
+        try {
+          const names = await readdir(path)
+          const infos = await Promise.all(names.slice(0, DRAFT_CANVAS_MTIME_FILES).map((name) => stat(`${path}/${name}`).catch(() => null)))
+          return infos.flatMap((info) => (info === null ? [] : [info.mtimeMs]))
+        } catch {
+          return null
+        }
+      },
+      realpath: async (path) => {
+        try {
+          return await realpath(path)
+        } catch {
+          return null // no flow/ link here
+        }
+      },
+    }),
   )
   // THE HEAVIEST READ IN THE APP, BOUNDED. A thread's tool outputs are its bulk
   // — measured 4.96 MB for 600 calls at 8 KB each — and the renderer mounts a

@@ -29,6 +29,14 @@
 // never traversed) while still catching `flow/`, then `flow/plans/`, then
 // `flow/plans/plan_x.md` being created in sequence on a brand-new project.
 //
+// Thread documents (plan `thread_artifacts`): the same watch also follows the
+// folders whose documents are listed in a conversation's artifacts drawer —
+// contracts, reviews, resources and the brain note folders (one level deeper),
+// plus a discovery's artifact page. They pass the same writer rule as a card
+// and leave the same kind of marker row, but they are observed on a separate
+// channel (`onDocument`) that never reaches `flow:artifactChanged`, so they
+// can never become a chat card. See WATCHED_DOC_DIRS.
+//
 // The `learn:narrate` invoke channel lives in this module too — it's the
 // natural pairing (the artifact watcher tells the renderer a doc changed; the
 // narrate action is what the renderer does about it), and both need the same
@@ -49,9 +57,11 @@ import type {
   IpcInvokeChannel,
   IpcRequest,
   IpcResponse,
+  ThreadArtifactKind,
 } from '../../shared/ipc-contract'
 import type { RootsProvider } from './flow-observer'
 import { formatArtifactMarker } from '../../shared/artifact-marker'
+import { classifyThreadArtifactPath } from '../../shared/thread-artifact-paths'
 import {
   docPathForWalkthrough,
   isWalkthroughBeingWritten,
@@ -69,8 +79,40 @@ const ARTIFACT_SUBDIRS: ReadonlyArray<{ dir: string; kind: FlowArtifactKind }> =
   { dir: 'brainstorms', kind: 'brainstorm' },
 ]
 
-/** Depth (below the watched root) needed to reach `flow/<subdir>/<file>`. */
-const WATCH_DEPTH = 2
+/**
+ * Every folder under `flow/` the watcher follows, with the thread-document kind
+ * its files record as and its depth below `flow/`. The three card folders come
+ * first and keep their card events; the rest are thread documents only — they
+ * reach the drawer through a marker and NEVER become a card (scanArtifacts,
+ * flow:listArtifacts and flow:artifactChanged keep answering card kinds only).
+ *
+ * The brain note folders sit one level deeper (`flow/brain/<sub>/<file>`), and
+ * only those three: the rest of `flow/brain/` (`index.md`, `.raw/`,
+ * `.structure/`, `.derived/`) is generated or untrusted, never a document an
+ * agent wrote. `flow/drafts/` is absent on purpose — canvases belong to the
+ * drafts observer, which marks them itself. What a FILE in these folders is,
+ * is decided by classifyThreadArtifactPath — the one path→kind rule; this
+ * table only says where to look.
+ */
+const WATCHED_DOC_DIRS: ReadonlyArray<{ dir: string; kind: ThreadArtifactKind; depth: number }> = [
+  { dir: 'discovery', kind: 'discovery', depth: 1 },
+  { dir: 'plans', kind: 'plan', depth: 1 },
+  { dir: 'brainstorms', kind: 'brainstorm', depth: 1 },
+  { dir: 'contracts', kind: 'contract', depth: 1 },
+  { dir: 'reviewed-code', kind: 'code-review', depth: 1 },
+  { dir: 'reviewed-pr', kind: 'pr-review', depth: 1 },
+  { dir: 'resources', kind: 'resource', depth: 1 },
+  { dir: 'brain/features', kind: 'note', depth: 2 },
+  { dir: 'brain/errors', kind: 'note', depth: 2 },
+  { dir: 'brain/decisions', kind: 'note', depth: 2 },
+]
+
+/**
+ * Depth (below the watched root) needed to reach the deepest watched file:
+ * `flow/` itself is one level, each folder's depth more, and its files one
+ * more — `flow/brain/features/<file>` needs 3.
+ */
+const WATCH_DEPTH = Math.max(...WATCHED_DOC_DIRS.map((entry) => entry.depth)) + 1
 
 /** Quiet window before a burst of writes to the same file collapses into one event. */
 const REFRESH_DEBOUNCE_MS = 300
@@ -162,10 +204,10 @@ function toPosix(path: string): string {
 }
 
 /**
- * chokidar `ignored` predicate for a root watch: prunes every path outside
- * `flow/{discovery,plans,brainstorms}` before chokidar descends into it (so
- * node_modules, .git, flow/archive, etc. are never traversed). Exported for
- * tests.
+ * True for a path outside the three CARD folders `flow/{discovery,plans,
+ * brainstorms}`. The watcher itself prunes with isOutsideWatchedDocDirs, which
+ * also keeps the thread-document folders; this answers the narrower card
+ * question and stays for its callers and tests. Exported for tests.
  */
 export function isOutsideArtifactSubdirs(rootPath: string, candidatePath: string): boolean {
   const rel = relative(rootPath, candidatePath)
@@ -176,6 +218,50 @@ export function isOutsideArtifactSubdirs(rootPath: string, candidatePath: string
   // flow/<subdir>[/<file>] — allow only the three watched subdirs (e.g.
   // reject flow/archive); WATCH_DEPTH already caps traversal beyond the file.
   return deriveArtifactKind(parts[1]) === null
+}
+
+/** True for a kind that renders as an inline card (discovery, plan, brainstorm). */
+export function isCardKind(kind: ThreadArtifactKind): kind is FlowArtifactKind {
+  return ARTIFACT_SUBDIRS.some((entry) => entry.kind === kind)
+}
+
+/**
+ * chokidar `ignored` predicate for the root watch: keeps the root, `flow`,
+ * every folder of WATCHED_DOC_DIRS (and `flow/brain` on the way to its note
+ * folders) and their DIRECT files; prunes everything else before chokidar
+ * descends — node_modules, .git, flow/archive, flow/drafts, flow/brain/.raw,
+ * flow/brain/index.md, and any nested folder inside a watched one. Exported
+ * for tests.
+ */
+export function isOutsideWatchedDocDirs(rootPath: string, candidatePath: string): boolean {
+  const rel = relative(rootPath, candidatePath)
+  if (rel === '' || rel.startsWith('..')) return false // the root itself — never ignore
+  const parts = rel.split(sep)
+  if (parts[0] !== 'flow') return true
+  const below = parts.slice(1)
+  if (below.length === 0) return false // 'flow' itself — always traversed
+  return !WATCHED_DOC_DIRS.some(({ dir }) => {
+    const segments = dir.split('/')
+    // A folder on the way to a watched one (`flow/brain`).
+    if (below.length < segments.length) return segments.slice(0, below.length).every((part, i) => part === below[i])
+    // The watched folder itself, or one of its direct files — never deeper.
+    return below.length <= segments.length + 1 && segments.every((part, i) => part === below[i])
+  })
+}
+
+/**
+ * A thread document observed on disk — any kind, cards included. It never
+ * reaches the renderer: it goes only to marker persistence, whose answer is
+ * the `threads:artifactsChanged` broadcast. `path` is the root-relative path
+ * the marker lists; `writtenPath`, when present, is the file whose WRITER owns
+ * it (a canvas lists as its folder but is written file by file).
+ */
+export interface ThreadDocumentObservation {
+  rootId: string
+  kind: ThreadArtifactKind
+  path: string
+  mtime: number
+  writtenPath?: string
 }
 
 // ── Observer ───────────────────────────────────────────────────────────────
@@ -201,6 +287,9 @@ interface RootArtifactWatch {
    * reports a moved folder's files as adds or changes) stays silent.
    */
   known: Map<string, string>
+  /** The same, for thread documents that are not cards: path → mtime, seeded
+   *  from a scan so a re-listed folder asks nobody who wrote it. */
+  knownDocs: Map<string, number>
   /** The root's file handler — kept so a re-check of the link can re-arm it. */
   onFileEvent?: (path: string) => void
 }
@@ -212,6 +301,7 @@ interface RootArtifactWatch {
  */
 export class ArtifactObserver {
   private readonly listeners = new Set<(event: FlowArtifactChangedEvent) => void>()
+  private readonly documentListeners = new Set<(observation: ThreadDocumentObservation) => void>()
   /** Per debounced path: is everything queued for it a re-listing (true) or did a real write arrive (false)? */
   private readonly pendingReplay = new Map<string, boolean>()
   private readonly watches = new Map<string, RootArtifactWatch>()
@@ -244,6 +334,18 @@ export class ArtifactObserver {
     }
   }
 
+  /**
+   * Thread documents that are NOT cards (reviews, contracts, notes, resources,
+   * a discovery's artifact page). Kept apart from `on` so they can never reach
+   * flow:artifactChanged and become a card.
+   */
+  onDocument(listener: (observation: ThreadDocumentObservation) => void): () => void {
+    this.documentListeners.add(listener)
+    return () => {
+      this.documentListeners.delete(listener)
+    }
+  }
+
   /** Stop all watchers. Safe to call twice. */
   async dispose(): Promise<void> {
     if (this.disposed) return
@@ -261,6 +363,7 @@ export class ArtifactObserver {
     this.watches.clear()
     await Promise.all(closing)
     this.listeners.clear()
+    this.documentListeners.clear()
   }
 
   // ── Internals ──────────────────────────────────────────────────────────
@@ -280,25 +383,33 @@ export class ArtifactObserver {
     const timers = new Map<string, NodeJS.Timeout>()
     // Watch the ROOT (always exists) rather than `flow/<subdir>` directly —
     // see the file-header note on why a directly-watched, initially-missing
-    // path never re-arms. `ignored` prunes everything outside
-    // flow/{discovery,plans,brainstorms} before chokidar descends into it, so
-    // this stays cheap even on a large repo.
+    // path never re-arms. `ignored` prunes everything outside the watched
+    // document folders before chokidar descends into it, so this stays cheap
+    // even on a large repo.
     const watcher = watch(rootPath, {
       depth: WATCH_DEPTH,
       ignoreInitial: true,
       persistent: true,
-      ignored: (path: string) => isOutsideArtifactSubdirs(rootPath, path),
+      ignored: (path: string) => isOutsideWatchedDocDirs(rootPath, path),
       awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 50 },
     })
     const known = new Map(scanArtifacts(rootPath).map((event) => [event.path, artifactSignature(event)]))
+    const knownDocs = scanThreadDocuments(rootPath)
     const onFileEvent = (path: string, replayed = false): void => {
       // A walkthrough page's event is its doc's event: the card re-reads
       // whether the page exists, and an open feature view reloads it.
       const docPath = artifactDocFor(path)
-      if (docPath === null) return
-      const parts = relative(rootPath, docPath).split(sep)
-      const kind = parts.length >= 2 ? deriveArtifactKind(parts[1]) : null
-      if (kind) this.queueEmit(rootPath, kind, docPath, timers, known, replayed)
+      if (docPath !== null) {
+        const parts = relative(rootPath, docPath).split(sep)
+        const kind = parts.length >= 2 ? deriveArtifactKind(parts[1]) : null
+        if (kind) this.queueEmit(rootPath, kind, docPath, timers, known, replayed)
+      }
+      // Everything that is a thread document but not a card — the page itself
+      // included — is observed for its writer's drawer only.
+      const classified = classifyThreadArtifactPath(toPosix(relative(rootPath, path)))
+      if (classified !== null && !isCardKind(classified.kind)) {
+        this.queueDocument(rootPath, path, timers, knownDocs)
+      }
     }
     watcher.on('add', onFileEvent)
     watcher.on('change', onFileEvent)
@@ -311,7 +422,7 @@ export class ArtifactObserver {
     watcher.on('error', (error) => {
       console.error(`[ArtifactObserver] Watcher error for ${rootPath}:`, error)
     })
-    const entry: RootArtifactWatch = { watcher, timers, link: null, known, onFileEvent }
+    const entry: RootArtifactWatch = { watcher, timers, link: null, known, knownDocs, onFileEvent }
     this.watches.set(rootPath, entry)
     // `flow/` itself replaced — provisioning moves it into the vault and leaves
     // a symlink — re-checks whether it now needs following (see armLinkWatch).
@@ -361,7 +472,7 @@ export class ArtifactObserver {
       depth: WATCH_DEPTH - 1,
       ignoreInitial: true,
       persistent: true,
-      ignored: (path: string) => isOutsideArtifactSubdirs(rootPath, asRootPath(path)),
+      ignored: (path: string) => isOutsideWatchedDocDirs(rootPath, asRootPath(path)),
       awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 50 },
     })
     const forward = (path: string, replayed = false): void => onFileEvent(asRootPath(path), replayed)
@@ -371,16 +482,19 @@ export class ArtifactObserver {
     // as initial and never reports. Offer every doc once it is ready; the
     // signature check (RootArtifactWatch.known) keeps the unchanged ones quiet.
     linkWatcher.on('ready', () => {
-      for (const { dir: subdir } of ARTIFACT_SUBDIRS) {
+      for (const { dir: subdir } of WATCHED_DOC_DIRS) {
         let names: string[]
         try {
-          names = fs.readdirSync(join(realFlow, subdir))
+          names = fs.readdirSync(join(realFlow, ...subdir.split('/')))
         } catch {
           continue
         }
         for (const name of names) {
-          const path = join(realFlow, subdir, name)
-          if (isArtifactFile(path) || isWalkthroughFile(path)) forward(path, true)
+          const path = join(realFlow, ...subdir.split('/'), name)
+          const relPath = `flow/${subdir}/${name}`
+          if (isArtifactFile(path) || isWalkthroughFile(path) || classifyThreadArtifactPath(relPath) !== null) {
+            forward(path, true)
+          }
         }
       }
     })
@@ -428,6 +542,53 @@ export class ArtifactObserver {
         this.emitChange(rootPath, kind, path, known, asReplay)
       }, REFRESH_DEBOUNCE_MS),
     )
+  }
+
+  /** Debounce a thread document's writes like a card's; keyed apart from the
+   *  card timers, since a walkthrough page queues both its doc and itself. */
+  private queueDocument(
+    rootPath: string,
+    path: string,
+    timers: Map<string, NodeJS.Timeout>,
+    knownDocs: Map<string, number>,
+  ): void {
+    const key = `document\n${path}`
+    const existing = timers.get(key)
+    if (existing) clearTimeout(existing)
+    timers.set(
+      key,
+      setTimeout(() => {
+        timers.delete(key)
+        this.emitDocument(rootPath, path, knownDocs)
+      }, REFRESH_DEBOUNCE_MS),
+    )
+  }
+
+  private emitDocument(rootPath: string, path: string, knownDocs: Map<string, number>): void {
+    if (this.documentListeners.size === 0) return
+    const classified = classifyThreadArtifactPath(toPosix(relative(rootPath, path)))
+    if (classified === null || isCardKind(classified.kind)) return
+    let mtimeMs: number
+    try {
+      const stat = fs.statSync(path)
+      // A folder inside flow/resources is not a document.
+      if (!stat.isFile()) return
+      mtimeMs = stat.mtimeMs
+    } catch {
+      // Removed, or vanished mid-write — nothing was written to attribute.
+      return
+    }
+    // Unchanged since last seen — a move or a re-listing, not a write: no
+    // writer lookup for a folder the vault link merely re-announced.
+    if (knownDocs.get(classified.path) === mtimeMs) return
+    knownDocs.set(classified.path, mtimeMs)
+    const observation: ThreadDocumentObservation = {
+      rootId: rootPath,
+      kind: classified.kind,
+      path: classified.path,
+      mtime: mtimeMs,
+    }
+    for (const listener of this.documentListeners) listener(observation)
   }
 
   private emitChange(
@@ -500,6 +661,35 @@ export function scanArtifacts(rootPath: string): FlowArtifactChangedEvent[] {
   return out
 }
 
+/**
+ * The last-known mtime of every thread document under a root that is NOT a
+ * card, by root-relative path — the seed for the watcher's "unchanged" check.
+ * Stats only (no reads); fail-soft on a missing folder or file.
+ */
+function scanThreadDocuments(rootPath: string): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const { dir } of WATCHED_DOC_DIRS) {
+    const folder = join(rootPath, 'flow', ...dir.split('/'))
+    let names: string[]
+    try {
+      names = fs.readdirSync(folder)
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      const classified = classifyThreadArtifactPath(`flow/${dir}/${name}`)
+      if (classified === null || isCardKind(classified.kind)) continue
+      try {
+        const stat = fs.statSync(join(folder, name))
+        if (stat.isFile()) out.set(classified.path, stat.mtimeMs)
+      } catch {
+        continue
+      }
+    }
+  }
+  return out
+}
+
 // ── Inline artifact markers (#1056) ───────────────────────────────────────
 
 /**
@@ -528,43 +718,72 @@ export interface ArtifactMarkerSink {
   append(threadId: string, content: string): void
 }
 
+/** What recording one observation did: whose it is, and whether a NEW marker
+ *  row was appended (the only case the thread's document list changed). */
+export interface MarkerRecordResult {
+  threadId: string | null
+  appended: boolean
+}
+
 /**
- * Build the per-event marker persister used by registerArtifactChannels: on a
- * live watcher event, record `[artifact] <kind> <path>` ONCE per
- * (thread, docPath) into the thread whose agent wrote the doc — and into no
- * other: a doc nobody's agent wrote (a hand edit, a re-listed folder) gets no
- * marker, never the thread that happens to be open. A doc in a project other than the thread's own carries that root
- * (`… @<root>`). An in-memory guard short-circuits repeat events within the
- * session before the store is queried. Fail-soft — a sink error is logged and
- * never breaks the broadcast path. Returns the thread the doc belongs to (or
- * null), which the broadcast carries so the renderer of THAT thread shows the
- * card even when the doc's project is not the active one. Exported for tests
- * (pure over the injected sink).
+ * Build the ONE marker recorder: on an observed document of any thread kind,
+ * record `[artifact] <kind> <path>` ONCE per (thread, path) into the thread
+ * whose agent wrote it — and into no other: a document nobody's agent wrote
+ * (a hand edit, a re-listed folder, Flow's own canvas edit) gets no marker,
+ * never the thread that happens to be open. A document in a project other than
+ * the thread's own carries that root (`… @<root>`). An in-memory guard
+ * short-circuits repeat events within the session before the store is queried.
+ * Fail-soft — a sink error is logged and never breaks the broadcast path.
+ *
+ * Returns the owning thread (the card broadcast carries it, so the renderer of
+ * THAT thread shows the card even when the doc's project is not the active
+ * one) and whether a row was appended — so `threads:artifactsChanged` fires
+ * only when a thread's list actually changed (allowed-pattern #17). The
+ * artifact channels and the drafts channels both build theirs here, so the
+ * attribution and dedupe rules live in one code path (allowed-pattern #14).
+ * Exported for tests (pure over the injected sink).
+ */
+export function makeThreadDocumentRecorder(
+  sink: ArtifactMarkerSink | null | undefined,
+): (observation: ThreadDocumentObservation) => MarkerRecordResult {
+  const recorded = new Set<string>()
+  return (observation: ThreadDocumentObservation): MarkerRecordResult => {
+    if (!sink) return { threadId: null, appended: false }
+    try {
+      // The WRITER owns the document (#1717), and nobody else does: no
+      // fallback to the open thread, which is how a doc crossed conversations.
+      const writtenPath = observation.writtenPath ?? observation.path
+      const threadId = sink.owningThreadFor(observation.rootId, writtenPath, observation.mtime)
+      if (threadId === null) return { threadId: null, appended: false }
+      const guardKey = `${threadId}\n${observation.rootId}\n${observation.path}`
+      if (recorded.has(guardKey)) return { threadId, appended: false }
+      const primary = sink.primaryRootOf?.(threadId) ?? null
+      const root = primary !== null && primary !== observation.rootId ? observation.rootId : undefined
+      const content = formatArtifactMarker(observation.kind, observation.path, root)
+      let appended = false
+      if (!sink.hasMarker(threadId, content)) {
+        sink.append(threadId, content)
+        appended = true
+      }
+      recorded.add(guardKey)
+      return { threadId, appended }
+    } catch (error) {
+      console.error('[ArtifactObserver] Failed to persist artifact marker:', error)
+      return { threadId: null, appended: false }
+    }
+  }
+}
+
+/**
+ * The card-event view of the recorder: the owning thread, or null. Kept for
+ * the card path's callers and tests; it is the same recorder underneath.
  */
 export function makeMarkerPersister(
   sink: ArtifactMarkerSink | null | undefined,
 ): (event: FlowArtifactChangedEvent) => string | null {
-  const recorded = new Set<string>()
-  return (event: FlowArtifactChangedEvent): string | null => {
-    if (!sink) return null
-    try {
-      // The WRITER owns the card (#1717), and nobody else does: no fallback
-      // to the open thread, which is how a doc crossed conversations.
-      const threadId = sink.owningThreadFor(event.rootId, event.path, event.mtime)
-      if (threadId === null) return null
-      const guardKey = `${threadId}\n${event.rootId}\n${event.path}`
-      if (recorded.has(guardKey)) return threadId
-      const primary = sink.primaryRootOf?.(threadId) ?? null
-      const root = primary !== null && primary !== event.rootId ? event.rootId : undefined
-      const content = formatArtifactMarker(event.kind, event.path, root)
-      if (!sink.hasMarker(threadId, content)) sink.append(threadId, content)
-      recorded.add(guardKey)
-      return threadId
-    } catch (error) {
-      console.error('[ArtifactObserver] Failed to persist artifact marker:', error)
-      return null
-    }
-  }
+  const record = makeThreadDocumentRecorder(sink)
+  return (event: FlowArtifactChangedEvent): string | null =>
+    record({ rootId: event.rootId, kind: event.kind, path: event.path, mtime: event.mtime }).threadId
 }
 
 // ── IPC registration ──────────────────────────────────────────────────────
@@ -615,7 +834,8 @@ export function parseNarrateResult(result: CliRunResult): NarrateResult {
 
 /**
  * Implements the contract's `learn:narrate` invoke channel and pushes
- * `flow:artifactChanged` events to every window. Returns a dispose function
+ * `flow:artifactChanged` events (card kinds) and `threads:artifactsChanged`
+ * (a new marker of any kind, owning thread only) to every window. Returns a dispose function
  * that unregisters the handler and stops the observer.
  */
 export function registerArtifactChannels(deps: ArtifactChannelDeps): () => void {
@@ -666,17 +886,31 @@ export function registerArtifactChannels(deps: ArtifactChannelDeps): () => void 
     return parseNarrateResult(result)
   })
 
-  const persistMarker = makeMarkerPersister(deps.markers)
+  // One recorder for both observations, so a card and a review share the same
+  // once-per-(thread, path) guard and the same writer rule.
+  const record = makeThreadDocumentRecorder(deps.markers)
+  /** The drawer's one cheap event: only the owning thread, only on a new row. */
+  const announce = (result: MarkerRecordResult): void => {
+    if (result.appended && result.threadId !== null) {
+      broadcast('threads:artifactsChanged', { threadId: result.threadId })
+    }
+  }
   const onArtifactChanged = (event: FlowArtifactChangedEvent): void => {
     // #1056: pin the doc to its thread's transcript position so the card
     // renders inline (not in a bottom pile) on every future reload — FIRST, so
     // the broadcast can say whose doc it is: a doc written into a project
     // attached to a thread is not the active project's, and only its thread
     // may show it.
-    const threadId = persistMarker(event)
+    const result = record({ rootId: event.rootId, kind: event.kind, path: event.path, mtime: event.mtime })
+    const threadId = result.threadId
     broadcast('flow:artifactChanged', threadId === null ? event : { ...event, threadId })
+    announce(result)
   }
   const unsubscribe = observer.on(onArtifactChanged)
+  // Reviews, contracts, notes, resources and artifact pages: recorded for
+  // their writer's drawer and announced there — never a flow:artifactChanged,
+  // so the chat cards never see them.
+  const unsubscribeDocuments = observer.onDocument((observation) => announce(record(observation)))
 
   return function disposeArtifactChannels(): void {
     for (const channel of registeredChannels) {
@@ -684,6 +918,7 @@ export function registerArtifactChannels(deps: ArtifactChannelDeps): () => void 
     }
     registeredChannels.length = 0
     unsubscribe()
+    unsubscribeDocuments()
     observer.dispose().catch((error) => {
       console.error('[ArtifactObserver] Dispose failed:', error)
     })

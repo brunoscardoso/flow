@@ -2300,6 +2300,51 @@ export interface FlowNotification {
 /** The three narratable artifact kinds, mapped 1:1 from their flow/ subdir. */
 export type FlowArtifactKind = 'discovery' | 'plan' | 'brainstorm'
 
+/**
+ * Every kind of Flow document a conversation can list in its thread-artifacts
+ * drawer. A superset of the card kinds (`FlowArtifactKind`): the card kinds
+ * keep their inline DISCOVERY/PLAN/BRAINSTORM cards, and the rest are listed
+ * in the drawer only — they never become chat cards.
+ */
+export type ThreadArtifactKind =
+  | FlowArtifactKind
+  | 'artifact-page'
+  | 'ui-draft'
+  | 'code-review'
+  | 'pr-review'
+  | 'contract'
+  | 'note'
+  | 'resource'
+
+/** One Flow document a conversation's agent wrote, as listed in the drawer. */
+export interface ThreadArtifact {
+  /** What the document is; decides its label and where it opens. */
+  kind: ThreadArtifactKind
+  /** Absolute project root the document lives in (addressing convention). */
+  rootId: string
+  /** Root-relative posix path. For 'ui-draft' the canvas folder
+   *  (`flow/drafts/<canvas>`); for 'artifact-page' the `.walkthrough.html`. */
+  path: string
+  /** Display title, derived from the document (its name, or its heading). */
+  title: string
+  /** File mtime (ms since epoch) when the document was last observed. */
+  mtime: number
+  /** Basename of an attached project's root. Absent for the thread's own
+   *  project, so the drawer can group documents by where they live. */
+  project?: string
+}
+
+/** The documents a conversation's agent wrote, returned by `threads:artifacts`. */
+export interface ThreadArtifactsResult {
+  artifacts: ThreadArtifact[]
+}
+
+/** A conversation's thread-artifacts list changed — re-read it. */
+export interface ThreadArtifactsChangedEvent {
+  /** The conversation whose list changed. */
+  threadId: string
+}
+
 /** The existing artifacts for a root, returned by `flow:listArtifacts`. */
 export interface FlowArtifactListResult {
   artifacts: FlowArtifactChangedEvent[]
@@ -6038,6 +6083,11 @@ export interface IpcInvokeMap {
     request: { threadId: string; toolCallId: string; outputLimit?: number }
     response: { messages: ThreadMessage[]; toolCalls: ToolCallRecord[] }
   }
+  /** The Flow documents this conversation's agent wrote (thread-artifacts drawer). */
+  'threads:artifacts': {
+    request: { threadId: string }
+    response: ThreadArtifactsResult
+  }
 
   // editor
   'editor:hover': { request: DocumentPositionParams; response: HoverResult | null }
@@ -8008,6 +8058,8 @@ export interface IpcEventMap {
   'flow:stateChanged': FlowState
   /** A discovery/plan/brainstorm doc was added or changed under flow/. */
   'flow:artifactChanged': FlowArtifactChangedEvent
+  /** A conversation's thread-artifacts list changed — the drawer re-reads it. */
+  'threads:artifactsChanged': ThreadArtifactsChangedEvent
   /** A canvas's files changed on disk (not by Flow's own writes) — coalesced per canvas. */
   'drafts:changed': DraftsChangedEvent
   /** One conversation's autopilot chain started, moved a step, or ended. */
@@ -8239,6 +8291,7 @@ export const IPC_INVOKE_CHANNELS = [
   'subtasks:list',
   'subtasks:stop',
   'threads:subagentTranscript',
+  'threads:artifacts',
   'editor:hover',
   'editor:definition',
   'editor:completions',
@@ -8583,6 +8636,7 @@ export const IPC_EVENT_CHANNELS = [
   'flow:notification',
   'flow:stateChanged',
   'flow:artifactChanged',
+  'threads:artifactsChanged',
   'drafts:changed',
   'flow:chainChanged',
   'blueprint:changed',
@@ -8731,6 +8785,10 @@ export interface FlowThreadsApi {
   subagentTranscript?(
     request: IpcRequest<'threads:subagentTranscript'>,
   ): Promise<IpcResponse<'threads:subagentTranscript'>>
+  /** The Flow documents this conversation's agent wrote (thread-artifacts drawer). */
+  artifacts(request: IpcRequest<'threads:artifacts'>): Promise<IpcResponse<'threads:artifacts'>>
+  /** A conversation's thread-artifacts list changed — re-read it. */
+  onArtifactsChanged(listener: (event: ThreadArtifactsChangedEvent) => void): Unsubscribe
   onStream(listener: (event: AgentStreamEvent) => void): Unsubscribe
   onPermissionRequest(listener: (request: PermissionRequest) => void): Unsubscribe
   onDialogRequest(listener: (request: UserQuestionRequest) => void): Unsubscribe

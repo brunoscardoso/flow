@@ -23,6 +23,9 @@ export const ICON_PATHS = {
   plus: 'M8 3 L8 13 M3 8 L13 8',
   search: 'M10.5 10.5 L14 14 M7 11.5 A4.5 4.5 0 1 0 7 2.5 A4.5 4.5 0 0 0 7 11.5',
   file: 'M4 1.5 H9.5 L12.5 4.5 V14.5 H4 Z M9.5 1.5 V4.5 H12.5',
+  // A page with a folded corner over the edge of a second one: the documents a
+  // conversation created (the thread-artifacts drawer's toggle).
+  documents: 'M5.5 4 H10 L13 7 V14.5 H5.5 Z M10 4 V7 H13 M3 12 V1.5 H8.5 L9.5 2.5',
   folder: 'M1.5 3.5 H6 L7.5 5.5 H14.5 V13 H1.5 Z',
   'folder-open': 'M1.5 3.5 H6 L7.5 5.5 H13 V6.5 M1.5 13 L3 6.5 H14.5 L13 13 Z M1.5 3.5 V13',
   terminal: 'M2 3 H14 V13 H2 Z M4.5 6 L7 8.5 L4.5 11 M8.5 11 H11.5',
