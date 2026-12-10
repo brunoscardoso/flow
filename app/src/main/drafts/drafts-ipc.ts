@@ -11,6 +11,8 @@
  * Writes to one canvas are serialized: two edits pressed in quick succession
  * each snapshot the file the other left, so undo walks back one at a time.
  */
+import { promises as fsPromises } from 'fs'
+import { join } from 'path'
 import { timed } from '../ipc/slow-handler'
 import type {
   IpcEventChannel,
@@ -19,7 +21,14 @@ import type {
   IpcRequest,
   IpcResponse,
 } from '../../shared/ipc-contract'
-import { isDraftSlug, resolveDraftPath, validateDraftEdit } from '../../shared/ui-drafts'
+import { DRAFTS_DIR, isDraftSlug, resolveDraftPath, validateDraftEdit, type DraftsChangedEvent } from '../../shared/ui-drafts'
+import { classifyThreadArtifactPath } from '../../shared/thread-artifact-paths'
+import {
+  makeThreadDocumentRecorder,
+  type ArtifactMarkerSink,
+  type MarkerRecordResult,
+  type ThreadDocumentObservation,
+} from '../flow/artifact-observer'
 import type { RootsProvider } from '../flow/flow-observer'
 import { applyDraftEdit } from './draft-edit'
 import {
@@ -48,6 +57,42 @@ export interface DraftChannelDeps {
   store: DraftStoreDeps
   /** Optional pre-built observer (tests). */
   observer?: DraftsObserver
+  /**
+   * The artifact observer's marker sink, so an agent's canvas is listed in the
+   * drawer of the thread that wrote it. Absent/null keeps the drafts channels
+   * broadcast-only (harnesses, older callers), like ArtifactChannelDeps.markers.
+   */
+  markers?: ArtifactMarkerSink | null
+}
+
+/**
+ * Record a `ui-draft` marker for the canvas a drafts change touched, attributed
+ * to the thread whose agent wrote one of its changed files (the first file with
+ * a writer decides). A canvas is a folder of many files, so the marker names
+ * the folder and the writer is read off each file. Flow's own canvas edits never
+ * get here — the drafts observer drops them before broadcasting — and a change
+ * no thread wrote records nothing. Async stats only (allowed-pattern #19).
+ */
+export async function recordDraftCanvas(
+  record: (observation: ThreadDocumentObservation) => MarkerRecordResult,
+  event: DraftsChangedEvent,
+  stat: (path: string) => Promise<{ mtimeMs: number }> = (path) => fsPromises.stat(path),
+): Promise<MarkerRecordResult> {
+  for (const file of event.files) {
+    const writtenPath = `${DRAFTS_DIR}/${event.canvas}/${file}`
+    // The one path→kind rule names the canvas folder the drawer lists.
+    const classified = classifyThreadArtifactPath(writtenPath)
+    if (classified === null || classified.kind !== 'ui-draft') continue
+    let mtime: number
+    try {
+      mtime = (await stat(join(event.rootPath, ...writtenPath.split('/')))).mtimeMs
+    } catch {
+      continue // removed since the change — nothing written to attribute
+    }
+    const result = record({ rootId: event.rootPath, kind: 'ui-draft', path: classified.path, writtenPath, mtime })
+    if (result.threadId !== null) return result
+  }
+  return { threadId: null, appended: false }
 }
 
 /** Run writes for one key one after another; reads are never queued. */
@@ -191,7 +236,20 @@ export function registerDraftChannels(deps: DraftChannelDeps): () => void {
     )
   })
 
-  const unsubscribe = observer.on((event) => broadcast('drafts:changed', event))
+  const recordMarker = deps.markers ? makeThreadDocumentRecorder(deps.markers) : null
+  const unsubscribe = observer.on((event) => {
+    broadcast('drafts:changed', event)
+    if (recordMarker === null) return
+    // After the canvas broadcast, never in its way: a marker failure is logged
+    // and the canvas still reloads.
+    recordDraftCanvas(recordMarker, event)
+      .then((result) => {
+        if (result.appended && result.threadId !== null) {
+          broadcast('threads:artifactsChanged', { threadId: result.threadId })
+        }
+      })
+      .catch((error) => console.error('[Drafts] Failed to record the canvas for its thread:', error))
+  })
 
   return function disposeDraftChannels(): void {
     for (const channel of registered) ipcMain.removeHandler(channel)

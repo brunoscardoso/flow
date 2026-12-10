@@ -38,6 +38,8 @@ import {
   normalizeLayoutState,
   normalizeLayoutStore,
   SOURCE_CONTROL_VISIBILITY_EVENT,
+  THREAD_ARTIFACTS_SET_OPEN_EVENT,
+  THREAD_ARTIFACTS_VISIBILITY_EVENT,
   type ShellLayoutState,
   type ShellLayoutStore,
 } from './layout-state'
@@ -1610,6 +1612,7 @@ export function mountShell(root: HTMLElement): ShellSurfaces {
       state.panelLayout = src.panelLayout
       state.activeRailItem = src.activeRailItem
       state.sidebarOpen = src.sidebarOpen
+      state.threadArtifactsOpen = src.threadArtifactsOpen
 
       // Root arrangement — applyLayout sets the root split sizes from state.splits.
       // normalizePanelLayout re-validates against the current MOVABLE_PANEL_IDS,
@@ -1634,6 +1637,12 @@ export function mountShell(root: HTMLElement): ShellSurfaces {
       // Restore sidebar view.
       applySidebarBody()
       sidebarPanels.setViewMode(src.sideViewMode === 'phases' ? 'phases' : 'changes')
+
+      // The artifacts drawer is the editor's; the shell only tells it what the
+      // stored layout says. Closed unless it was saved open.
+      document.dispatchEvent(
+        new CustomEvent(THREAD_ARTIFACTS_SET_OPEN_EVENT, { detail: { open: src.threadArtifactsOpen === true } }),
+      )
     } finally {
       hydrating = false
     }
@@ -1642,6 +1651,14 @@ export function mountShell(root: HTMLElement): ShellSurfaces {
   // Initial render with the provisional default; hydrate() settles it once the
   // active project resolves (and on every switch thereafter).
   applyLayout(layout)
+
+  // The artifacts drawer announces every open and close; the layout records
+  // that announcement rather than a guess of its own. During hydrate the
+  // announcement is the echo of the restore itself, and saveActive skips it.
+  document.addEventListener(THREAD_ARTIFACTS_VISIBILITY_EVENT, (event) => {
+    state.threadArtifactsOpen = (event as CustomEvent<{ visible?: boolean }>).detail?.visible === true
+    saveActive()
+  })
 
   // THE THREAD SIGNAL. threads/index.ts announces every selection — and the
   // return to the project view (threadId null) — with the thread's own project

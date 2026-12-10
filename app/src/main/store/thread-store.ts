@@ -19,6 +19,10 @@ import { cachedFileChanges } from './tool-file-change-cache'
  *  "has been updated" from it, without loading the result itself. */
 const WRITE_OUTPUT_HEAD_CHARS = 200
 import { parseRunTweaksByProject, type RunTweaksByProject } from '../../shared/run-setup'
+import { FILE_CHANGE_TOOLS } from '../../shared/tool-file-changes'
+
+/** `FILE_CHANGE_TOOLS` as SQL parameters, lowercased like the query compares. */
+const FILE_CHANGE_TOOL_NAMES: readonly string[] = [...FILE_CHANGE_TOOLS]
 
 export type { SubtaskRecord, SubtaskState }
 
@@ -2381,6 +2385,85 @@ export class ThreadStore extends EventEmitter {
       )
       .all(threadId) as Array<{ tool_name: string; file_path: string | null }>
     return rows.map((row) => ({ toolName: row.tool_name, filePath: row.file_path }))
+  }
+
+  /**
+   * The content of a thread's thread-document marker rows (`[artifact] <kind>
+   * <path>`), oldest first — the drawer's primary source. Content only: the
+   * prefix filter is in the QUERY (allowed-pattern #18), so a long thread's
+   * messages never cross into JS to find a handful of one-line markers.
+   */
+  listArtifactMarkerContents(threadId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT content FROM messages
+          WHERE thread_id = ? AND parent_tool_call_id IS NULL AND role = 'system'
+            AND content LIKE '[artifact] %'
+          ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(threadId) as Array<{ content: string }>
+    return rows.map((row) => row.content)
+  }
+
+  /**
+   * The paths a thread's SUCCESSFUL file-changing tool calls wrote — path
+   * strings only, sub-agent calls included (they write documents too).
+   *
+   * A Write's input is the whole document, so SQLite extracts the path fields
+   * itself and the blob never becomes a JS string (allowed-pattern #18).
+   * Codex stores a `file_change` item as a `Write` whose paths are in
+   * `$.changes[*].path`. Only `apply_patch` keeps its paths inside the patch
+   * text, so ONLY those rows ship their input, to be parsed by the shared
+   * `patchChanges`. `json_valid` guards non-JSON inputs, which SQLite would
+   * otherwise raise on.
+   */
+  listFileWritePaths(
+    threadId: string,
+  ): Array<{ toolName: string; paths: string[]; patchInput: string | null }> {
+    const rows = this.db
+      .prepare(
+        `SELECT tool_name,
+                CASE WHEN json_valid(input_json) THEN
+                  json_array(
+                    json_extract(input_json, '$.file_path'),
+                    json_extract(input_json, '$.notebook_path'),
+                    json_extract(input_json, '$.path')
+                  )
+                END AS direct_paths,
+                CASE WHEN json_valid(input_json) AND json_type(input_json, '$.changes') = 'array' THEN
+                  (SELECT json_group_array(json_extract(c.value, '$.path'))
+                     FROM json_each(tool_calls.input_json, '$.changes') c)
+                END AS codex_paths,
+                CASE WHEN lower(tool_name) = 'apply_patch' THEN input_json END AS patch_input
+           FROM tool_calls
+          WHERE thread_id = ? AND status = 'success'
+            AND lower(tool_name) IN (${FILE_CHANGE_TOOL_NAMES.map(() => '?').join(',')})
+          ORDER BY started_at ASC, id ASC`,
+      )
+      // The tool names come from the shared set every other file-change reader
+      // uses, so a runtime added there is read here too (allowed-pattern #14).
+      .all(threadId, ...FILE_CHANGE_TOOL_NAMES) as Array<{
+      tool_name: string
+      direct_paths: string | null
+      codex_paths: string | null
+      patch_input: string | null
+    }>
+    const parse = (json: string | null): string[] => {
+      if (json === null) return []
+      try {
+        const parsed = JSON.parse(json) as unknown
+        return Array.isArray(parsed)
+          ? parsed.filter((value): value is string => typeof value === 'string' && value !== '')
+          : []
+      } catch {
+        return [] // SQLite built the JSON itself; unreachable, but a malformed row must not fail the read
+      }
+    }
+    return rows.map((row) => ({
+      toolName: row.tool_name,
+      paths: [...parse(row.direct_paths), ...parse(row.codex_paths)],
+      patchInput: row.patch_input,
+    }))
   }
 
   // ── Subtasks (plan_mid-run-subtasks) ──────────────────────────────────

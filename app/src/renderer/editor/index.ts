@@ -49,6 +49,11 @@ import { isModalOverlayOpen } from '../modal-overlay'
 import { runInWantedScope } from '../tab-scope-gate'
 import { Breadcrumb } from './breadcrumb'
 import {
+  mountThreadArtifactsDrawer,
+  THREAD_ARTIFACTS_TOGGLE_EVENT,
+  THREAD_ARTIFACTS_VISIBILITY_EVENT,
+} from '../threads/thread-artifacts-drawer'
+import {
   contentHash,
   decideDirtyRestore,
   decideLiveReopen,
@@ -254,7 +259,9 @@ export function initEditor(surfaces: ShellSurfaces): EditorApi {
   // Body: the Monaco host and any view elements are stacked absolutely so a
   // shown view fully covers the (hidden) editor surface beneath it.
   const bodyEl = document.createElement('div')
-  bodyEl.style.cssText = 'flex:1;min-height:0;position:relative;'
+  // `min-width:0` because the body now shares a row with the artifacts drawer;
+  // without it a wide view would push the drawer off the right edge.
+  bodyEl.style.cssText = 'flex:1;min-height:0;min-width:0;position:relative;'
   const hostEl = document.createElement('div')
   // Height only — MonacoHost sets its container's position itself.
   hostEl.style.cssText = 'height:100%;'
@@ -292,8 +299,20 @@ export function initEditor(surfaces: ShellSurfaces): EditorApi {
   // The open file's path, under the tabs (polish, 2026-11-17).
   const breadcrumb = new Breadcrumb()
   editorWrap.appendChild(breadcrumb.element)
-  editorWrap.appendChild(bodyEl)
+  // THE DRAWER DOCKS BESIDE THE BODY, NOT INSIDE IT (plan thread_artifacts,
+  // note 8). The body's views are stacked absolutely and swapped per tab, so a
+  // drawer inside it would belong to one tab; a row under the top bar keeps it
+  // on the right edge across tab changes without covering the tabs or the
+  // toolbar. It starts closed — the shell opens it when the restored layout
+  // says it was open.
+  const bodyRow = document.createElement('div')
+  bodyRow.style.cssText = 'flex:1;min-height:0;display:flex;'
+  bodyRow.appendChild(bodyEl)
+  const artifactsDrawerHost = document.createElement('div')
+  bodyRow.appendChild(artifactsDrawerHost)
+  editorWrap.appendChild(bodyRow)
   surfaces.editor.replaceChildren(editorWrap)
+  const artifactsDrawer = mountThreadArtifactsDrawer(artifactsDrawerHost)
 
   const openFiles = new Map<string, OpenFileInfo>()
   // Open tabs whose backing file was deleted/renamed on disk while dirty (#294).
@@ -1962,6 +1981,7 @@ export function initEditor(surfaces: ShellSurfaces): EditorApi {
       window.removeEventListener('keydown', onKeydown)
       fileTree.dispose()
       host.dispose()
+      artifactsDrawer.dispose()
       openFiles.clear()
     },
   }
@@ -2018,6 +2038,7 @@ function buildViewActions(): HTMLElement {
     { icon: 'map', label: 'Blueprint', event: 'flow:open-blueprint' },
     { icon: 'globe', label: 'Browser', event: 'flow:open-browser' },
     { icon: 'terminal', label: 'Terminal', event: 'flow:toggle-terminal' },
+    { icon: 'documents', label: 'Artifacts', event: THREAD_ARTIFACTS_TOGGLE_EVENT },
   ]
 
   for (const { icon, label, event } of ACTIONS) {
@@ -2048,6 +2069,21 @@ function buildViewActions(): HTMLElement {
       }
       paint(true)
       document.addEventListener('flow:terminal-visible', (e) => {
+        paint((e as CustomEvent<{ visible?: boolean }>).detail?.visible === true)
+      })
+    }
+
+    // The artifacts drawer is a toggle too, and the same rule holds: the button
+    // paints from the visibility the drawer ANNOUNCES, never from counting its
+    // own presses (#1401). Unpressed until the drawer says otherwise.
+    if (event === THREAD_ARTIFACTS_TOGGLE_EVENT) {
+      const paint = (visible: boolean): void => {
+        btn.classList.toggle('active', visible)
+        btn.setAttribute('aria-pressed', String(visible))
+        btn.title = visible ? 'Hide artifacts' : 'Show the documents this chat created'
+      }
+      paint(false)
+      document.addEventListener(THREAD_ARTIFACTS_VISIBILITY_EVENT, (e) => {
         paint((e as CustomEvent<{ visible?: boolean }>).detail?.visible === true)
       })
     }

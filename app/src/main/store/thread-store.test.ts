@@ -2285,3 +2285,100 @@ describe('ThreadStore Claude in Chrome (v45)', () => {
     expect(store.getThread(thread.id)?.chrome).toBe(true)
   })
 })
+
+describe('ThreadStore thread-artifacts reads', () => {
+  let tempDir: string
+  let db: FlowDatabase
+  let store: ThreadStore
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'flow-thread-artifacts-'))
+    db = openDatabase(join(tempDir, 'flow.sqlite'))
+    store = new ThreadStore(db)
+  })
+
+  afterEach(() => {
+    db.close()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  describe('listArtifactMarkerContents', () => {
+    it('returns only the top-level [artifact] system rows of that thread, oldest first', () => {
+      const a = store.createThread({ projectRoot: ROOT_A })
+      const b = store.createThread({ projectRoot: ROOT_A })
+      store.appendMessage(a.id, 'system', '[artifact] plan flow/plans/plan_a_v1.md')
+      store.appendMessage(a.id, 'user', '[artifact] plan flow/plans/user_typed.md')
+      store.appendMessage(a.id, 'assistant', '[artifact] plan flow/plans/assistant_said.md')
+      store.appendMessage(a.id, 'system', 'Some other system note')
+      store.appendMessage(a.id, 'system', '[artifact] code-review flow/reviewed-code/r.md')
+      store.appendMessage(a.id, 'system', '[artifact] plan flow/plans/sub.md', null, 'tool-parent')
+      store.appendMessage(b.id, 'system', '[artifact] plan flow/plans/plan_b_v1.md')
+
+      expect(store.listArtifactMarkerContents(a.id)).toEqual([
+        '[artifact] plan flow/plans/plan_a_v1.md',
+        '[artifact] code-review flow/reviewed-code/r.md',
+      ])
+      expect(store.listArtifactMarkerContents(b.id)).toEqual(['[artifact] plan flow/plans/plan_b_v1.md'])
+    })
+  })
+
+  describe('listFileWritePaths', () => {
+    const call = (
+      threadId: string,
+      toolName: string,
+      input: unknown,
+      status: 'success' | 'error' | 'pending' = 'success',
+    ): void => {
+      const record = store.recordToolCall({
+        threadId,
+        toolName,
+        inputJson: typeof input === 'string' ? input : JSON.stringify(input),
+      })
+      if (status !== 'pending') store.updateToolCall(record.id, { status, completedAt: new Date().toISOString() })
+    }
+
+    it('returns paths of successful file-changing calls only, never a Write\u2019s content', () => {
+      const t = store.createThread({ projectRoot: ROOT_A })
+      const other = store.createThread({ projectRoot: ROOT_A })
+      const secret = 'DOCUMENT-BODY-'.repeat(50)
+      call(t.id, 'Write', { file_path: '/p/flow/plans/a.md', content: secret })
+      call(t.id, 'Edit', { file_path: '/p/flow/plans/b.md', old_string: 'x', new_string: 'y' })
+      call(t.id, 'NotebookEdit', { notebook_path: '/p/n.ipynb' })
+      call(t.id, 'Write', { path: '/p/flow/plans/c.md', content: 'c' })
+      call(t.id, 'Write', { file_path: '/p/flow/plans/failed.md', content: 'x' }, 'error')
+      call(t.id, 'Write', { file_path: '/p/flow/plans/pending.md', content: 'x' }, 'pending')
+      call(t.id, 'Read', { file_path: '/p/flow/plans/read.md' })
+      call(t.id, 'Bash', { command: 'echo > /p/flow/plans/sh.md' })
+      call(other.id, 'Write', { file_path: '/p/flow/plans/other_thread.md', content: 'x' })
+
+      const rows = store.listFileWritePaths(t.id)
+      // started_at ties within a millisecond, so compare as a set
+      expect(rows.flatMap((row) => row.paths).sort()).toEqual([
+        '/p/flow/plans/a.md',
+        '/p/flow/plans/b.md',
+        '/p/flow/plans/c.md',
+        '/p/n.ipynb',
+      ])
+      expect(JSON.stringify(rows)).not.toContain('DOCUMENT-BODY')
+      expect(rows.every((row) => row.patchInput === null)).toBe(true)
+    })
+
+    it('reads a Codex file_change item\u2019s changes[].path', () => {
+      const t = store.createThread({ projectRoot: ROOT_A })
+      call(t.id, 'Write', { changes: [{ path: '/p/flow/plans/x.md', kind: 'add' }, { path: '/p/flow/contracts/y.md', kind: 'update' }] })
+      expect(store.listFileWritePaths(t.id).flatMap((row) => row.paths)).toEqual([
+        '/p/flow/plans/x.md',
+        '/p/flow/contracts/y.md',
+      ])
+    })
+
+    it('ships the input for apply_patch only, and tolerates a non-JSON input', () => {
+      const t = store.createThread({ projectRoot: ROOT_A })
+      call(t.id, 'apply_patch', '*** Begin Patch\n*** Add File: /p/flow/plans/z.md\n+hi\n*** End Patch')
+      call(t.id, 'Write', 'this is not json')
+      const rows = store.listFileWritePaths(t.id)
+      expect(rows.find((row) => row.toolName.toLowerCase() === 'apply_patch')?.patchInput).toContain('Add File: /p/flow/plans/z.md')
+      expect(rows.find((row) => row.toolName === 'Write')).toMatchObject({ paths: [], patchInput: null })
+    })
+  })
+})
