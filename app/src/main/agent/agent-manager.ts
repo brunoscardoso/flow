@@ -231,9 +231,24 @@ export const ASKING_BRIEFING = [
 ].join(' ')
 
 /**
+ * How to write shell commands so they run without a question. The agent stops
+ * for approval on commands whose target it cannot resolve statically — a `cd`
+ * followed by a write, a `$VAR` or `$(…)` in a path, a wildcard path — in every
+ * permission mode, and a chained command never matches a saved Bash rule. Phase
+ * sub-agents wrote test and lint runs exactly that way (user report, 2026-12-21).
+ */
+export const SHELL_BRIEFING = [
+  'Write shell commands with absolute paths.',
+  'Do not start a command with `cd` and do not put a shell variable or `$(…)` in a path.',
+  'Run one write per command, and list files by name instead of with a wildcard.',
+  'Commands written like that run without stopping to ask the person.',
+  'Give the same rule to any sub-agent whose prompt you write.',
+].join(' ')
+
+/**
  * The whole append for a Claude session's system prompt: the thread's situation
- * (only when it has a worktree), the writing rules, the answer shape, then how
- * to ask. One function, so the parts never drift into separate call sites
+ * (only when it has a worktree), the writing rules, the answer shape, how to
+ * ask, then how to write shell commands. One function, so the parts never drift into separate call sites
  * deciding independently what a session is told (allowed-pattern #14).
  *
  * Claude-only, for the reason `TURN_CLOSE_BRIEFING` gives: the runtime providers
@@ -246,7 +261,7 @@ export function sessionBriefing(thread: {
   worktreeBase: string | null
 }): string {
   const situation = threadWorktreeBriefing(thread)
-  return [situation, writingRulesBriefing(), TURN_CLOSE_BRIEFING, ASKING_BRIEFING]
+  return [situation, writingRulesBriefing(), TURN_CLOSE_BRIEFING, ASKING_BRIEFING, SHELL_BRIEFING]
     .filter((part): part is string => part !== null)
     .join('\n\n')
 }
