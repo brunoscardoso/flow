@@ -732,4 +732,58 @@ describe('PermissionBroker', () => {
       await callAndPark(SAVE, {})
     })
   })
+
+  describe('a conversation set to "Doesn\'t ask"', () => {
+    // Real commands a phase sub-agent sent while its conversation was set to
+    // not ask. The agent's safety checks route them here even under
+    // bypassPermissions, and no saved Bash rule can match them (chained).
+    const CD_AND_VARIABLES = {
+      command: 'R=$PWD && cd $TMPDIR/pt && PYTHONPATH=$R $R/.venv/bin/python -m pytest -n 2 -q',
+    }
+    const SUBSTITUTION = {
+      command: 'F=($(git diff --name-only | grep \'\\.py$\')); .venv/bin/ruff check "${F[@]}"',
+    }
+
+    it('asks for these commands while the conversation asks first', async () => {
+      broker.setDontAskLookup(() => false)
+      const { result, request } = await callAndPark('Bash', CD_AND_VARIABLES)
+      expect(requests).toHaveLength(1)
+      broker.respond(request.requestId, 'deny')
+      await expect(result).resolves.toMatchObject({ behavior: 'deny' })
+    })
+
+    it('allows them without a card, and reads the mode for this thread', async () => {
+      const looked: string[] = []
+      broker.setDontAskLookup((threadId) => {
+        looked.push(threadId)
+        return true
+      })
+      for (const input of [CD_AND_VARIABLES, SUBSTITUTION]) {
+        await expect(callTool('Bash', input)).resolves.toMatchObject({ behavior: 'allow', updatedInput: input })
+      }
+      expect(looked).toEqual([THREAD_ID, THREAD_ID])
+      expect(requests).toEqual([])
+      // Nothing is remembered: switching back to asking asks again.
+      expect(broker.listRules(PROJECT_ROOT)).toEqual([])
+    })
+
+    it('runs the approved-tool observer before allowing an edit', async () => {
+      broker.setDontAskLookup(() => true)
+      const observed: string[] = []
+      broker.setApprovedToolObserver(async (call) => {
+        observed.push(call.toolName)
+      })
+      const result = await callTool('Edit', { file_path: `${PROJECT_ROOT}/src/a.ts` })
+      expect(result.behavior).toBe('allow')
+      expect(observed).toEqual(['Edit'])
+    })
+
+    it('a lookup that throws asks rather than runs', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => undefined)
+      broker.setDontAskLookup(() => {
+        throw new Error('boom')
+      })
+      await callAndPark('Bash', CD_AND_VARIABLES)
+    })
+  })
 })

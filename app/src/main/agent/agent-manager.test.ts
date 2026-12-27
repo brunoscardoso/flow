@@ -33,6 +33,7 @@ import {
   threadWorktreeBriefing,
   TURN_CLOSE_BRIEFING,
   ASKING_BRIEFING,
+  SHELL_BRIEFING,
   sessionBriefing,
   runtimeFirstPrompt,
   type QueryFunction,
@@ -2300,7 +2301,7 @@ describe('AgentManager', () => {
       // …and the append rides along, which is the half the fold depends on:
       // the writing rules, then the answer shape.
       expect(prompt).toMatchObject({
-        append: `${writingRulesBriefing()}\n\n${TURN_CLOSE_BRIEFING}\n\n${ASKING_BRIEFING}`,
+        append: `${writingRulesBriefing()}\n\n${TURN_CLOSE_BRIEFING}\n\n${ASKING_BRIEFING}\n\n${SHELL_BRIEFING}`,
       })
       manager.dispose()
     })
@@ -2322,7 +2323,7 @@ describe('AgentManager', () => {
         typeof prompt === 'object' && prompt !== null && 'append' in prompt
           ? String(prompt.append)
           : ''
-      expect(append).toBe(`${writingRulesBriefing()}\n\n${TURN_CLOSE_BRIEFING}\n\n${ASKING_BRIEFING}`)
+      expect(append).toBe(`${writingRulesBriefing()}\n\n${TURN_CLOSE_BRIEFING}\n\n${ASKING_BRIEFING}\n\n${SHELL_BRIEFING}`)
       expect(append).not.toContain('worktree')
       manager.dispose()
     })
@@ -2676,8 +2677,8 @@ describe('session briefings compose the one writing-rules text', () => {
     worktreeBranch: null,
   }
 
-  it('a Claude briefing is the writing rules, then the answer shape, then how to ask', () => {
-    expect(sessionBriefing(noWorktree)).toBe(`${writingRulesBriefing()}\n\n${TURN_CLOSE_BRIEFING}\n\n${ASKING_BRIEFING}`)
+  it('a Claude briefing is the writing rules, then the answer shape, how to ask, then shell commands', () => {
+    expect(sessionBriefing(noWorktree)).toBe(`${writingRulesBriefing()}\n\n${TURN_CLOSE_BRIEFING}\n\n${ASKING_BRIEFING}\n\n${SHELL_BRIEFING}`)
   })
 
   it('a runtime first prompt is the writing rules, then the text', () => {
@@ -2718,5 +2719,14 @@ describe('session briefings compose the one writing-rules text', () => {
     const sentences = ASKING_BRIEFING.split(/(?<=[.!?])\s+/).filter((s) => s.length > 0)
     const long = sentences.filter((s) => s.split(/\s+/).length > 25)
     expect(long).toEqual([])
+  })
+  it('tells a Claude session to write shell commands that need no approval', () => {
+    // A phase sub-agent ran `R=$PWD && cd $TMPDIR/pt && …` and
+    // `F=($(git diff …)); ruff check …`, and every one stopped for a person.
+    expect(SHELL_BRIEFING).toMatch(/absolute paths/)
+    expect(SHELL_BRIEFING).toMatch(/`cd`/)
+    expect(SHELL_BRIEFING).toMatch(/sub-agent/)
+    const sentences = SHELL_BRIEFING.split(/(?<=[.!?])\s+/).filter((s) => s.length > 0)
+    expect(sentences.filter((s) => s.split(/\s+/).length > 25)).toEqual([])
   })
 })

@@ -1307,6 +1307,9 @@ function bootstrapMainProcess(): void {
     })
   }
   const permissions = new PermissionBroker(db)
+  // A conversation set to "Doesn't ask" never shows a permission card, even
+  // for the calls the agent's own safety checks still send here.
+  permissions.setDontAskLookup((threadId) => threadStore.getThread(threadId)?.bypassPermissions === true)
   // Per-project Anthropic accounts: the resolver picks each project's account
   // (override ?? default ?? legacy) and the AgentManager injects its isolated
   // CLAUDE_CONFIG_DIR at session start (fail-closed when unavailable).

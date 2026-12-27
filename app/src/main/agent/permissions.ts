@@ -151,6 +151,23 @@ export type QuestionAsker = (
  */
 export type AskFirstLookup = (threadId: string, toolName: string) => boolean
 
+/**
+ * Is this conversation set to "Doesn't ask" RIGHT NOW? Read at call time from
+ * the thread, not from the session, so a switch the SDK could not take live
+ * still governs the next call. Injected by the app wiring; absent → every
+ * conversation asks. Must not throw; a throw is treated as "asks".
+ *
+ * Why it exists: under bypassPermissions the agent still routes some calls
+ * through canUseTool — its own safety checks for shell commands it cannot
+ * resolve statically (`cd` + a write, `$VAR` / `$(…)` paths, `rm`). Without
+ * this the broker showed a card for every one of them in a conversation the
+ * person had set to not ask, and "Always allow" could not help: a chained
+ * command never matches a saved Bash rule (SEC-1). Writes outside the
+ * conversation's projects are still denied by the containment PreToolUse hook,
+ * which runs before canUseTool in every mode.
+ */
+export type DontAskLookup = (threadId: string) => boolean
+
 /** The card title for an ask-first connector tool. Plain words, no tool name. */
 export const ASK_FIRST_TITLE = 'This connector action is set to ask first'
 
@@ -160,6 +177,7 @@ export class PermissionBroker extends EventEmitter {
   private questionAsker: QuestionAsker | null = null
   private mergeStateProbe: MergeStateProbe | null = null
   private askFirstLookup: AskFirstLookup | null = null
+  private dontAskLookup: DontAskLookup | null = null
 
   constructor(private readonly db: FlowDatabase) {
     super()
@@ -178,6 +196,23 @@ export class PermissionBroker extends EventEmitter {
   /** Attach (or clear) the ask-first lookup — see AskFirstLookup (plan_connectors). */
   setAskFirstLookup(lookup: AskFirstLookup | null): void {
     this.askFirstLookup = lookup
+  }
+
+  /** Attach (or clear) the "Doesn't ask" lookup — see DontAskLookup. */
+  setDontAskLookup(lookup: DontAskLookup | null): void {
+    this.dontAskLookup = lookup
+  }
+
+  /** Whether the conversation is set to not ask. A lookup that throws asks:
+   *  an unverifiable mode costs one question, never a silent run. */
+  private isDontAsk(threadId: string): boolean {
+    if (this.dontAskLookup === null) return false
+    try {
+      return this.dontAskLookup(threadId)
+    } catch (error) {
+      console.error('[Permissions] dont-ask lookup failed:', error)
+      return false
+    }
   }
 
   /** Whether a connector tool asks first. A lookup that throws asks: an
@@ -259,6 +294,18 @@ export class PermissionBroker extends EventEmitter {
           }
         }
         return { behavior: 'allow', updatedInput, toolUseID: options.toolUseID }
+      }
+
+      // "DOESN'T ASK" — the person set this conversation to act without
+      // waiting. Anything that still reaches here (the agent's own safety
+      // checks, see DontAskLookup) is allowed without a card. Placed after the
+      // question picker, which is a question to answer and not a permission,
+      // and ahead of every other gate, which the comments below already
+      // document as skipped in this mode. The observer still runs so the diff
+      // review captures the file's content before an edit.
+      if (this.isDontAsk(threadId)) {
+        await this.notifyApproved(threadId, projectRoot, toolName, input)
+        return { behavior: 'allow', updatedInput: input, toolUseID: options.toolUseID }
       }
 
       // plan-flow's own flow/ bookkeeping (tasklist, brain, plans…) is auto-
